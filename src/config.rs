@@ -96,6 +96,8 @@ pub struct AppConfig {
     pub database_min_connections: u32,
     /// Seconds a request waits for a free pooled connection before failing.
     pub database_acquire_timeout_secs: u32,
+    /// Listen address: `APP_BIND_ADDR`, else `0.0.0.0:$PORT` when the host
+    /// assigns a port (Railway, Heroku, Render), else `127.0.0.1:3000`.
     pub bind_addr: String,
     pub jwt_secret: SecretString,
     pub webhook_secret: SecretString,
@@ -280,7 +282,10 @@ impl AppConfig {
             database_max_connections,
             database_min_connections,
             database_acquire_timeout_secs,
-            bind_addr: std::env::var("APP_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into()),
+            bind_addr: bind_addr(
+                std::env::var("APP_BIND_ADDR").ok(),
+                std::env::var("PORT").ok(),
+            )?,
             jwt_secret: secret("JWT_SECRET")?,
             webhook_secret: secret("WEBHOOK_SECRET")?,
             stellar_system_wallet: Arc::new(env("STELLAR_SYSTEM_WALLET_ADDRESS")?),
@@ -332,6 +337,25 @@ impl AppConfig {
 /// HMAC-SHA256 security degrades significantly with keys shorter than
 /// 32 bytes; this constant makes the threshold explicit and testable.
 pub const MIN_SECRET_LEN: usize = 32;
+
+/// Resolves the listen address. An explicit `APP_BIND_ADDR` wins. Otherwise a
+/// platform-assigned `PORT` binds all interfaces: the platform's proxy reaches
+/// the container over its network, so a loopback-only listener would never
+/// receive a request.
+fn bind_addr(app_bind_addr: Option<String>, port: Option<String>) -> Result<String, String> {
+    if let Some(addr) = app_bind_addr.filter(|a| !a.trim().is_empty()) {
+        return Ok(addr);
+    }
+    match port.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .map(|p| format!("0.0.0.0:{p}"))
+            .ok_or_else(|| format!("PORT must be a port number (1-65535), got {port:?}")),
+        None => Ok("127.0.0.1:3000".into()),
+    }
+}
 
 fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is required"))
@@ -462,6 +486,22 @@ mod tests {
         let debug_str = format!("{key:?}");
         assert_eq!(debug_str, "[REDACTED]");
         assert_eq!(key.expose(), &[0xABu8; 32]);
+    }
+
+    #[test]
+    fn bind_addr_prefers_app_bind_addr_then_port() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(bind_addr(None, None).unwrap(), "127.0.0.1:3000");
+        assert_eq!(bind_addr(None, some("8080")).unwrap(), "0.0.0.0:8080");
+        assert_eq!(
+            bind_addr(some("0.0.0.0:3000"), some("8080")).unwrap(),
+            "0.0.0.0:3000"
+        );
+        assert_eq!(bind_addr(some(""), some(" 8080 ")).unwrap(), "0.0.0.0:8080");
+        assert_eq!(bind_addr(None, some("")).unwrap(), "127.0.0.1:3000");
+        assert!(bind_addr(None, some("http")).is_err());
+        assert!(bind_addr(None, some("0")).is_err());
+        assert!(bind_addr(None, some("70000")).is_err());
     }
 
     #[test]
