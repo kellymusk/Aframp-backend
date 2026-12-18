@@ -546,17 +546,25 @@ async fn send_code(otp: &dyn OtpProvider, phone_number: &str, code: &str) -> Res
         .map_err(|err| OtpError::SendFailed(err.to_string()))
 }
 
+/// Generates a uniformly random 6-digit OTP code.
+///
+/// Uses rejection sampling rather than `next_u32() % 1_000_000`: since
+/// `2^32` is not a multiple of `1_000_000`, the modulo operation would bias
+/// the low values (`[0, 2^32 mod 1_000_000)`) slightly upward. We instead
+/// draw until the value falls below the largest multiple of the keyspace
+/// that fits in `u32`, which yields an exactly uniform distribution.
 fn generate_code() -> String {
-    let mut rng = rand::thread_rng();
-    let n = rng.next_u32() % 1_000_000;
-    format!("{n:06}")
-}
+    const KEYS: u32 = 1_000_000;
+    // Largest multiple of KEYS that fits in u32: 4294 * 1_000_000 = 4_294_000_000.
+    const LIMIT: u32 = (u32::MAX / KEYS) * KEYS;
 
-fn hash_code(secret: &str, challenge_id: Uuid, code: &str) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-    let mut bytes = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let n = u32::from_be_bytes(bytes) % 1_000_000;
+    let mut rng = rand::thread_rng();
+    let n = loop {
+        let v = rng.next_u32();
+        if v < LIMIT {
+            break v % KEYS;
+        }
+    };
     format!("{n:06}")
 }
 
@@ -615,9 +623,14 @@ mod tests {
 
     #[test]
     fn generated_code_is_six_digits() {
-        let code = generate_code();
-        assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        for _ in 0..1_000 {
+            let code = generate_code();
+            assert_eq!(code.len(), 6, "code must be exactly 6 digits: {code}");
+            assert!(
+                code.chars().all(|c| c.is_ascii_digit()),
+                "code must contain only ASCII digits: {code}"
+            );
+        }
     }
 
     /// Regression test for #1419: two concurrent signups for the same email
