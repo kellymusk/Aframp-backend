@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::password;
-use crate::models::{Merchant, User, UserProfile};
+use crate::models::{Merchant, Session, User, UserProfile};
 
 /// Number of consecutive failed login attempts before an account is locked.
 const MAX_FAILED_ATTEMPTS: i32 = 10;
@@ -205,6 +205,100 @@ pub async fn login(
     }
 
     Ok((user, merchant))
+}
+
+/// Lists a merchant's active (non-revoked, non-expired) sessions, most
+/// recently seen first.
+#[tracing::instrument(skip_all, err, fields(%merchant_id))]
+pub async fn list_active_sessions(
+    db: &PgPool,
+    merchant_id: Uuid,
+) -> Result<Vec<Session>, sqlx::Error> {
+    sqlx::query_as::<_, Session>(
+        "SELECT id, merchant_id, user_id, jti, user_agent, ip_address, \
+                created_at, last_seen_at, expires_at, revoked_at
+           FROM sessions
+          WHERE merchant_id = $1
+            AND revoked_at IS NULL
+            AND expires_at > now()
+          ORDER BY last_seen_at DESC",
+    )
+    .bind(merchant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes a single session, scoped to the owning merchant. Returns `true`
+/// when a row was revoked, `false` when the session does not exist, belongs
+/// to another merchant, or was already revoked/expired.
+#[tracing::instrument(skip_all, err, fields(%merchant_id, %session_id))]
+pub async fn revoke_session(
+    db: &PgPool,
+    merchant_id: Uuid,
+    session_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE sessions
+            SET revoked_at = now()
+          WHERE id = $1
+            AND merchant_id = $2
+            AND revoked_at IS NULL",
+    )
+    .bind(session_id)
+    .bind(merchant_id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Records a newly issued session (or refreshes an existing one keyed by
+/// `jti`), updating its metadata and sliding the expiry forward.
+#[tracing::instrument(skip_all, err, fields(%merchant_id, %user_id))]
+pub async fn record_session(
+    db: &PgPool,
+    merchant_id: Uuid,
+    user_id: Uuid,
+    jti: &str,
+    user_agent: Option<&str>,
+    ip_address: Option<&str>,
+    expires_at: chrono::DateTime<Utc>,
+) -> Result<Session, sqlx::Error> {
+    sqlx::query_as::<_, Session>(
+        "INSERT INTO sessions (merchant_id, user_id, jti, user_agent, ip_address, expires_at)
+              VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (jti) DO UPDATE
+                SET user_agent = EXCLUDED.user_agent,
+                    ip_address = EXCLUDED.ip_address,
+                    last_seen_at = now(),
+                    expires_at = EXCLUDED.expires_at,
+                    revoked_at = NULL
+         RETURNING id, merchant_id, user_id, jti, user_agent, ip_address, \
+                   created_at, last_seen_at, expires_at, revoked_at",
+    )
+    .bind(merchant_id)
+    .bind(user_id)
+    .bind(jti)
+    .bind(user_agent)
+    .bind(ip_address)
+    .bind(expires_at)
+    .fetch_one(db)
+    .await
+}
+
+/// Bumps `last_seen_at` for a session identified by its JTI. Best-effort:
+/// a missing row is not an error.
+#[tracing::instrument(skip_all, err)]
+pub async fn touch_session(db: &PgPool, jti: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE sessions
+            SET last_seen_at = now()
+          WHERE jti = $1
+            AND revoked_at IS NULL",
+    )
+    .bind(jti)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[tracing::instrument(skip_all, err, fields(%user_id))]

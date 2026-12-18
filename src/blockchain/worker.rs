@@ -95,6 +95,11 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
 
     let results = listener.fetch_deposits_since(&address_cursors).await?;
     for result in results {
+        // Track deposit-processing outcomes separately from cursor-advance
+        // failures. A deposit that genuinely fails to process must keep the
+        // cursor from advancing so it is retried on the next poll; a transient
+        // wallet-lookup failure during the cursor update must not, since the
+        // deposits themselves were already handled (and dedupe on tx hash).
         let mut all_processed = true;
         for deposit in result.deposits {
             if let Err(err) = process_deposit(db, deposit).await {
@@ -109,6 +114,9 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
         let Some(next_cursor) = result.next_cursor else {
             continue;
         };
+        if !all_processed {
+            continue;
+        }
         let wallet = match wallets::wallet_by_address(db, &result.address).await {
             Ok(Some(w)) => w,
             Ok(None) => continue,
@@ -117,7 +125,7 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
                 continue;
             }
         };
-        if !all_processed || wallet.last_polled_cursor.as_deref() == Some(next_cursor.as_str()) {
+        if wallet.last_polled_cursor.as_deref() == Some(next_cursor.as_str()) {
             continue;
         }
         if let Err(err) = wallets::update_last_polled_cursor(db, wallet.id, &next_cursor).await {

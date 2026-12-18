@@ -99,15 +99,19 @@ pub fn normalize_email(email: &str) -> String {
     format!("{}@{}", local.to_ascii_lowercase(), domain.to_ascii_lowercase())
 }
 
-/// Nigerian bank codes are a 3-digit string starting with a non-zero digit
-/// (e.g. "058", "011", "033"). Codes with a leading zero (e.g. "001",
-/// "000") are rejected: they are not real CBN codes and Paystack's resolve
-/// endpoint rejects them with a confusing provider error, so we fail cleanly
-/// at the API boundary instead.
+/// Nigerian bank codes are a 3-digit string (e.g. "058", "011", "033").
+///
+/// Paystack constraint (issue #1471): Paystack's resolve endpoint rejects the
+/// placeholder codes `000` and `001` with a confusing provider error, so we
+/// fail cleanly at the API boundary instead. We only deny those specific
+/// codes — a blanket "no leading zero" rule would wrongly reject real CBN
+/// codes such as `070` (Fidelity Bank) and `076` (Polaris Bank).
 pub fn is_valid_bank_code(code: &str) -> bool {
+    const KNOWN_INVALID_CODES: &[&str] = &["000", "001"];
+
     code.len() == 3
         && code.chars().all(|c| c.is_ascii_digit())
-        && !code.starts_with('0')
+        && !KNOWN_INVALID_CODES.contains(&code)
 }
 
 /// NUBAN account numbers are exactly 10 digits.
@@ -225,6 +229,13 @@ mod tests {
         assert!(is_valid_bank_code("058"));
         assert!(is_valid_bank_code("011"));
         assert!(is_valid_bank_code("033"));
+    }
+
+    #[test]
+    fn bank_code_accepts_real_cbn_codes_starting_with_zero() {
+        // Issue #1571: real CBN codes that begin with `0` must be accepted.
+        assert!(is_valid_bank_code("070")); // Fidelity Bank
+        assert!(is_valid_bank_code("076")); // Polaris Bank
     }
 
     #[test]
