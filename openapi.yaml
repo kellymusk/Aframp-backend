@@ -833,7 +833,9 @@ paths:
       description: >
         Supports conditional requests: send back the `ETag` from a prior
         response as `If-None-Match` to get `304 Not Modified` when nothing
-        changed.
+        changed. Each payment includes `payment_request_id` (nullable) so a
+        merchant can link a transaction to the payment request it fulfilled
+        without a separate `GET /payment-requests` lookup.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -898,6 +900,31 @@ paths:
           description: Not Modified — client's cached copy is still current
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /transactions/{id}:
+    get:
+      tags: [Money]
+      summary: Read one detected payment
+      description: >
+        Returns a single payment by id, scoped to the authenticated merchant
+        (another merchant's payment answers 404, exactly as a nonexistent id
+        does). The response includes `payment_request_id` (nullable) when the
+        deposit fulfilled a payment request, enabling reconciliation without a
+        separate `GET /payment-requests` lookup.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Payment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /analytics:
     get:
@@ -2258,6 +2285,16 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         flagged: { type: boolean, description: Deposit exceeded an anomaly threshold and is under review; it is still credited. }
+        payment_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            The payment request this deposit fulfilled, when one was matched
+            (set by the blockchain worker when the deposit is correlated to a
+            payment request). Null for deposits that did not fulfil a payment
+            request, and for rows that pre-date correlation tracking.
+          example: 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
 
     DailyPaymentAggregate:
       type: object

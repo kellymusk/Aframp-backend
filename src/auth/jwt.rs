@@ -142,7 +142,9 @@ pub enum VerifyError {
     Database(#[from] sqlx::Error),
 }
 
-/// [`verify`], plus a check that the token's `jti` hasn't been revoked.
+/// [`verify`], plus a check that the token's `jti` hasn't been revoked and
+/// that the token wasn't issued before a per-user revocation cutoff (see
+/// [`revoke_all_for_user`]).
 pub async fn verify_active(db: &PgPool, secret: &str, token: &str) -> Result<Claims, VerifyError> {
     let claims = verify(secret, token)?;
     if let Some(jti) = claims.jti {
@@ -154,6 +156,18 @@ pub async fn verify_active(db: &PgPool, secret: &str, token: &str) -> Result<Cla
         if revoked {
             return Err(VerifyError::Revoked);
         }
+    }
+    let user_revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM revoked_tokens
+             WHERE jti = $1 AND expires_at > now()
+         )",
+    )
+    .bind(user_revocation_jti(claims.sub))
+    .fetch_one(db)
+    .await?;
+    if user_revoked {
+        return Err(VerifyError::Revoked);
     }
     Ok(claims)
 }
@@ -187,29 +201,39 @@ pub async fn revoke(db: &PgPool, claims: &Claims) -> Result<(), sqlx::Error> {
     .map(|_| ())
 }
 
-/// Revokes every outstanding token for `user_id` by inserting all of the
-/// user's unexpired `jti`s into `revoked_tokens`. Used when an account is
+/// Revokes every outstanding token for `user_id`. Used when an account is
 /// deleted so any in-flight JWT held by a client (or a copy on another
 /// device) is rejected by [`verify_active`].
 ///
-/// Legacy tokens issued before `jti` existed carry `jti = None` and are not
-/// tracked in `revoked_tokens`, so they cannot be revoked here; they remain
-/// valid only until their own `exp` and are otherwise gated by
-/// `session_is_valid` (which returns `false` once `deleted_at` is set).
+/// JWTs are stateless and are not persisted anywhere, so there is no
+/// per-user token table to enumerate. Instead we record a per-user
+/// revocation cutoff in `revoked_tokens` (with `jti` set to a sentinel and
+/// `user_id` populated); [`verify_active`] rejects any token for that user
+/// whose `iat` is at or before the cutoff. This covers legacy tokens with
+/// `jti = None` as well, which the per-`jti` revocation path cannot.
 pub async fn revoke_all_for_user(db: &PgPool, user_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM revoked_tokens WHERE expires_at < now()")
         .execute(db)
         .await?;
+    let cutoff = Utc::now();
+    let expires_at = cutoff + Duration::days(MAX_SESSION_DAYS);
     sqlx::query(
-        "INSERT INTO revoked_tokens (jti, expires_at)
-         SELECT jti, expires_at FROM user_tokens
-         WHERE user_id = $1 AND expires_at > now()
-         ON CONFLICT (jti) DO NOTHING",
+        "INSERT INTO revoked_tokens (jti, user_id, expires_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (jti) DO UPDATE SET expires_at = EXCLUDED.expires_at",
     )
+    .bind(user_revocation_jti(user_id))
     .bind(user_id)
+    .bind(expires_at)
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// Deterministic sentinel `jti` used to store a per-user revocation cutoff
+/// in `revoked_tokens`.
+fn user_revocation_jti(user_id: Uuid) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("revoke-all:{user_id}").as_bytes())
 }
 
 #[cfg(test)]
