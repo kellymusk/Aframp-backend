@@ -73,3 +73,11 @@ uniquely identifies a merchant, attribution is unambiguous even with no memo.
   a Horizon streaming cursor per wallet is the natural upgrade path.
 - The vestigial `src/stellar/mod.rs` stub should be deleted once the per-wallet
   design is fully stable, to avoid confusing future contributors.
+
+---
+
+## Related ADRs
+
+- [ADR-005: Wallet secret encryption at rest](./ADR-005-wallet-secret-encryption-at-rest.md)
+  — details the AES-256-GCM encryption model, key rotation, and zeroization
+  guarantees for the merchant seeds described above.

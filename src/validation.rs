@@ -174,7 +174,10 @@ pub fn validate_name(name: &str) -> Result<String, &'static str> {
 /// - At least 8 characters (improved from 1Password's minimum)
 /// - At least one uppercase letter
 /// - At least one digit
-/// - At least one special character
+/// - At least one special character: a printable ASCII non-alphanumeric
+///   character (e.g. `!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`, `-`, `_`, `.`).
+///   Whitespace (including spaces) does not count, and non-ASCII letters or
+///   digits (e.g. `é`, `中`) do not satisfy the requirement.
 ///
 /// Returns Ok(()) if valid, or Err with a Vec of specific requirement messages.
 pub fn validate_password(password: &str) -> Result<(), Vec<&'static str>> {
@@ -192,8 +195,13 @@ pub fn validate_password(password: &str) -> Result<(), Vec<&'static str>> {
         errors.push("must contain at least one digit");
     }
 
-    if !password.chars().any(|c| !c.is_alphanumeric()) {
-        errors.push("must contain at least one special character");
+    if !password
+        .chars()
+        .any(|c| c.is_ascii_graphic() && !c.is_ascii_alphanumeric())
+    {
+        errors.push(
+            "must contain at least one special character (printable ASCII non-alphanumeric; spaces do not count)",
+        );
     }
 
     if errors.is_empty() {
@@ -243,9 +251,32 @@ mod tests {
             vec![
                 "must contain at least one uppercase letter",
                 "must contain at least one digit",
-                "must contain at least one special character",
+                "must contain at least one special character (printable ASCII non-alphanumeric; spaces do not count)",
             ]
         );
         assert!(validate_password("Sh0rt!").unwrap_err().contains(&"must be at least 8 characters"));
+    }
+
+    #[test]
+    fn password_rejects_non_ascii_letters_as_special_characters() {
+        // Issue #1567: Unicode letters must not satisfy the special-character check.
+        let err = validate_password("Password123é").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+        let err = validate_password("Password123中").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+    }
+
+    #[test]
+    fn password_rejects_space_as_special_character() {
+        // Issue #1567: a space is not a special character.
+        let err = validate_password("Password 123").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+    }
+
+    #[test]
+    fn password_accepts_printable_ascii_special_character() {
+        // Issue #1567: a valid ASCII special character passes.
+        assert!(validate_password("Password123!").is_ok());
+        assert!(validate_password("Password123@").is_ok());
     }
 }
