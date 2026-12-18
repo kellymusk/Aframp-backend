@@ -841,8 +841,15 @@ paths:
         - name: asset
           in: query
           required: false
-          description: Only return payments in this asset (exact match, e.g. XLM, cNGN).
-          schema: { type: string }
+          description: >
+            Only return payments in this asset (exact match, e.g. `XLM`, `cNGN`,
+            `USDC`). Case-sensitive; stored verbatim on the payment row. An
+            unrecognised value returns an empty list rather than a `400` — the
+            set of valid assets is open-ended. When combined with `cursor`, the
+            cursor still applies; the filter narrows the result set.
+          schema:
+            type: string
+            example: cNGN
         - name: status
           in: query
           required: false

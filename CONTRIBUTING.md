@@ -8,6 +8,8 @@ Thank you for your interest in contributing! This document explains how to contr
 
 All open-source contributions happen on the **`dev-backend`** branch. A CI guard job (`Guard`) runs on every push and pull request to that branch. **If your changes touch any file outside the sandbox, the CI will fail and your PR cannot be merged.**
 
+The guard is defined in [`.github/workflows/guard.yml`](.github/workflows/guard.yml). Read it if you want to see the exact list of protected paths that are checked.
+
 ### What you CAN change on `dev-backend`
 
 | Path | Purpose |
@@ -33,6 +35,30 @@ Everything else is protected:
 - `SECURITY.md` — security policy
 
 Changes to protected paths require a maintainer-authored PR against the **`main`** branch with an approved code review from `@kelly-musk`.
+
+### Examples of allowed vs. protected changes
+
+| Change | Allowed on `dev-backend`? |
+|--------|---------------------------|
+| Add `tests/refund_flow.rs` | ✅ Yes |
+| Fix a typo in `docs/architecture.md` | ✅ Yes |
+| Add a benchmark in `scripts/bench_transfers.sh` | ✅ Yes |
+| Document a new endpoint in `openapi.yaml` | ✅ Yes |
+| Add an entry to `CHANGELOG.md` | ✅ Yes |
+| Fix a bug in `src/handlers/payments.rs` | ❌ No — protected |
+| Add a column in `migrations/20250101_add_col.sql` | ❌ No — protected |
+| Bump a crate version in `Cargo.toml` | ❌ No — protected |
+| Edit `.github/workflows/ci.yml` | ❌ No — protected |
+
+### How to submit a test, a doc improvement, or a proposal
+
+You never need to touch `src/` to contribute:
+
+- **A test** — add or update a file under `tests/`. If you are testing behaviour that does not exist yet, write the test against the expected contract and reference the issue in your PR description; a maintainer will implement the change on `main`.
+- **A doc improvement** — edit files under `docs/`, or update `API.md`, `openapi.yaml`, `README.md`, or `CHANGELOG.md`. Proposals and ADRs belong in `docs/`.
+- **A proposal** — add a markdown file under `docs/proposals/` (or the relevant `docs/` subdirectory) describing the problem, the proposed design, and the trade-offs. Link it from your PR description and open an issue for discussion.
+
+If your contribution genuinely requires a change in `src/`, open an issue describing the change and let a maintainer handle it in a PR against `main`.
 
 ### Do not modify `Cargo.toml` or `Cargo.lock` on `dev-backend`
 
@@ -62,7 +88,6 @@ a dependency change is genuinely required, open an issue and let a maintainer
 handle it in a PR against `main`.
 
 ---
-=======
 
 ## Getting Started
 
