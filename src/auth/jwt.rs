@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -143,19 +143,145 @@ pub enum VerifyError {
 }
 
 /// [`verify`], plus a check that the token's `jti` hasn't been revoked.
+///
+/// A token is rejected when its `jti` appears in `revoked_tokens` or when the
+/// corresponding `sessions` row has been revoked (`revoked_at IS NOT NULL`).
 pub async fn verify_active(db: &PgPool, secret: &str, token: &str) -> Result<Claims, VerifyError> {
     let claims = verify(secret, token)?;
     if let Some(jti) = claims.jti {
-        let revoked: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM revoked_tokens WHERE jti = $1)")
-                .bind(jti)
-                .fetch_one(db)
-                .await?;
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM revoked_tokens WHERE jti = $1)
+                 OR EXISTS (SELECT 1 FROM sessions WHERE jti = $1 AND revoked_at IS NOT NULL)",
+        )
+        .bind(jti)
+        .fetch_one(db)
+        .await?;
         if revoked {
             return Err(VerifyError::Revoked);
         }
     }
     Ok(claims)
+}
+
+/// Metadata captured when a session is created.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMeta {
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+}
+
+/// A single active session as returned by [`list_active_sessions`].
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub jti: Uuid,
+    pub user_id: Uuid,
+    pub merchant_id: Option<Uuid>,
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Records a session row for a freshly issued token. Tokens without a `jti`
+/// (legacy) are ignored.
+pub async fn create_session(
+    db: &PgPool,
+    claims: &Claims,
+    meta: &SessionMeta,
+) -> Result<(), sqlx::Error> {
+    let Some(jti) = claims.jti else {
+        return Ok(());
+    };
+    let expires_at = DateTime::<Utc>::from_timestamp(claims.exp as i64, 0)
+        .unwrap_or_else(|| Utc::now() + Duration::hours(TOKEN_TTL_HOURS));
+    let created_at = DateTime::<Utc>::from_timestamp(claims.iat as i64, 0)
+        .unwrap_or_else(Utc::now);
+    sqlx::query(
+        "INSERT INTO sessions (jti, user_id, merchant_id, user_agent, ip_address, created_at, last_seen, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
+         ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(jti)
+    .bind(claims.sub)
+    .bind(claims.merchant_id)
+    .bind(meta.user_agent.as_deref())
+    .bind(meta.ip_address.as_deref())
+    .bind(created_at)
+    .bind(expires_at)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Lists the unexpired, unrevoked sessions for `user_id`, optionally scoped to
+/// a merchant. Newest sessions come first.
+pub async fn list_active_sessions(
+    db: &PgPool,
+    user_id: Uuid,
+    merchant_id: Option<Uuid>,
+) -> Result<Vec<SessionInfo>, sqlx::Error> {
+    sqlx::query_as::<_, SessionInfo>(
+        "SELECT jti, user_id, merchant_id, user_agent, ip_address, created_at, last_seen, expires_at
+         FROM sessions
+         WHERE user_id = $1
+           AND ($2::uuid IS NULL OR merchant_id = $2)
+           AND revoked_at IS NULL
+           AND expires_at > now()
+         ORDER BY last_seen DESC",
+    )
+    .bind(user_id)
+    .bind(merchant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes a single session belonging to `user_id`. Returns `true` when a
+/// session was revoked, `false` when no matching active session existed.
+pub async fn revoke_session(
+    db: &PgPool,
+    user_id: Uuid,
+    jti: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "UPDATE sessions SET revoked_at = now()
+         WHERE jti = $1 AND user_id = $2 AND revoked_at IS NULL
+         RETURNING expires_at",
+    )
+    .bind(jti)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(expires_at) = expires_at else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO revoked_tokens (jti, expires_at) VALUES ($1, $2)
+         ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(jti)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
+    Ok(true)
+}
+
+/// Minimum interval between `last_seen` updates for a session.
+const LAST_SEEN_THROTTLE_SECS: i64 = 60;
+
+/// Updates `last_seen` for a session, throttled so it isn't written on every
+/// request.
+pub async fn touch_session(db: &PgPool, jti: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE sessions SET last_seen = now()
+         WHERE jti = $1
+           AND last_seen < now() - make_interval(secs => $2)",
+    )
+    .bind(jti)
+    .bind(LAST_SEEN_THROTTLE_SECS as f64)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Revokes the token identified by `claims` until it would have expired.
@@ -205,6 +331,22 @@ pub async fn revoke_all_for_user(db: &PgPool, user_id: Uuid) -> Result<(), sqlx:
          SELECT jti, expires_at FROM user_tokens
          WHERE user_id = $1 AND expires_at > now()
          ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO revoked_tokens (jti, expires_at)
+         SELECT jti, expires_at FROM sessions
+         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
+         ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(user_id)
     .execute(db)

@@ -100,7 +100,13 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || (a == 198 && (18..20).contains(&b))) // 198.18.0.0/15 benchmarking
         }
         IpAddr::V6(v6) => {
+            // Normalize IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible
+            // (`::a.b.c.d`) forms to their IPv4 representation so link-local
+            // metadata addresses like `::ffff:169.254.169.254` are blocked.
             if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
                 return is_public_ip(IpAddr::V4(v4));
             }
             let first = v6.segments()[0];
@@ -182,7 +188,9 @@ pub async fn register(
         return Err(RegisterWebhookError::InvalidUrl);
     }
     if !allow_private_targets {
-        // `host_str` keeps IPv6 brackets; strip them before parsing.
+        // `host_str` keeps IPv6 brackets; strip them before parsing. This
+        // covers both plain IPv4 literals (`169.254.169.254`) and IPv6
+        // literals including IPv4-mapped forms (`[::ffff:169.254.169.254]`).
         let host = parsed
             .host_str()
             .unwrap_or_default()
@@ -299,6 +307,75 @@ pub async fn unhealthy_webhooks(
     .bind(threshold)
     .fetch_all(db)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn is_public_ip_blocks_metadata_ipv4_literal() {
+        let ip: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(!is_public_ip(ip));
+    }
+
+    #[test]
+    fn is_public_ip_blocks_ipv4_mapped_metadata_literal() {
+        let ip: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(!is_public_ip(ip));
+    }
+
+    #[test]
+    fn is_public_ip_blocks_ipv4_mapped_private_literals() {
+        for s in ["::ffff:10.0.0.5", "::ffff:127.0.0.1", "::ffff:192.168.1.1"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_public_ip(ip), "{s} should be non-public");
+        }
+    }
+
+    #[test]
+    fn is_public_ip_allows_public_addresses() {
+        for s in ["8.8.8.8", "1.1.1.1", "::ffff:8.8.8.8"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_public_ip(ip), "{s} should be public");
+        }
+    }
+
+    #[test]
+    fn register_rejects_metadata_ipv4_literal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // No database is touched: validation must fail before any query.
+            let db = sqlx::PgPool::connect_lazy("postgres://localhost/none").unwrap();
+            let err = register(
+                &db,
+                Uuid::nil(),
+                "http://169.254.169.254/latest/meta-data/",
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, RegisterWebhookError::PrivateTarget));
+        });
+    }
+
+    #[test]
+    fn register_rejects_ipv4_mapped_metadata_literal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = sqlx::PgPool::connect_lazy("postgres://localhost/none").unwrap();
+            let err = register(
+                &db,
+                Uuid::nil(),
+                "http://[::ffff:169.254.169.254]/latest/meta-data/",
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, RegisterWebhookError::PrivateTarget));
+        });
+    }
 }
 
 /// Hex HMAC-SHA256 of `body` keyed with `secret` — what receivers recompute
