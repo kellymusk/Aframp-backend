@@ -117,7 +117,7 @@ pub async fn list(
         let filtered: Vec<Payment> = rows
             .into_iter()
             .filter(|p| match asset {
-                Some(a) => p.asset == a,
+                Some(a) => p.asset.eq_ignore_ascii_case(a),
                 None => true,
             })
             .filter(|p| match status {
