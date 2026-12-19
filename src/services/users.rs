@@ -246,6 +246,50 @@ pub async fn merchant_by_user(db: &PgPool, user_id: Uuid) -> Result<Option<Merch
     .await
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ChangePasswordError {
+    #[error("current password is incorrect")]
+    WrongCurrentPassword,
+    #[error("failed to hash password")]
+    Hash,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Verifies `current_password`, stores the new hash and stamps
+/// `password_changed_at`. The caller is responsible for revoking the user's
+/// outstanding tokens afterwards.
+pub async fn change_password(
+    db: &PgPool,
+    user_id: Uuid,
+    current_password: &str,
+    new_password: &str,
+) -> Result<(), ChangePasswordError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(stored) = stored else {
+        return Err(ChangePasswordError::WrongCurrentPassword);
+    };
+    if !password::verify(current_password, &stored) {
+        return Err(ChangePasswordError::WrongCurrentPassword);
+    }
+    let new_hash = password::hash(new_password).map_err(|_| ChangePasswordError::Hash)?;
+    sqlx::query(
+        "UPDATE users
+            SET password_hash = $2, password_changed_at = $3, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(&new_hash)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[tracing::instrument(skip_all, err, fields(%merchant_id))]
 pub async fn merchant_by_id(
     db: &PgPool,
