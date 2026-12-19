@@ -22,11 +22,16 @@ pub struct Payment {
     /// Set when the deposit tripped an anomaly threshold; see
     /// `blockchain::worker::DepositAnomalyThresholds`.
     pub flagged: bool,
+    /// What the row represents: `deposit` for a customer payment into the
+    /// merchant's custodial wallet (the column default), or `sweep` for an
+    /// internal transfer to the settlement wallet written by
+    /// `services::payments::record_sweep`.
+    pub payment_type: String,
 }
 
 impl Payment {
     /// Header row for the CSV export of transaction history.
-    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at";
+    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at,payment_type";
 
     /// Render this payment as a single CSV record (no trailing newline).
     ///
@@ -46,6 +51,7 @@ impl Payment {
             self.confirmations.to_string(),
             self.created_at.to_rfc3339(),
             self.updated_at.to_rfc3339(),
+            csv_escape(&self.payment_type),
         ];
         fields.join(",")
     }

@@ -46,3 +46,45 @@ fixed dummy hash before returning the generic `401 Unauthorized` response. This 
 response timing for "unknown email" and "wrong password" indistinguishable at the HTTP
 level, so timing measurements cannot be used to enumerate accounts. All failure modes return
 the same status and body.
+
+## Admin dashboard Content-Security-Policy
+
+`GET /admin` (`src/api/admin.rs` → `dashboard()`) serves a static, self-contained page
+(`src/api/admin_dashboard.html`, embedded with `include_str!`) with this policy:
+
+```
+default-src 'self';
+script-src 'sha256-<hash of the inline script>';
+style-src 'self' 'unsafe-inline';
+img-src 'self' data:;
+frame-ancestors 'none';
+base-uri 'none';
+form-action 'self'
+```
+
+| Directive | Why |
+|-----------|-----|
+| `default-src 'self'` | Nothing loads from another origin; the dashboard only calls this API. |
+| `script-src 'sha256-…'` | Only the page's own inline `<script>` may run. Any injected script, inline or remote, is blocked. `'unsafe-inline'` is never allowed for scripts. |
+| `style-src 'self' 'unsafe-inline'` | The page uses an inline `<style>` block. Styles can't execute code. |
+| `img-src 'self' data:` | Allows inline icons only. |
+| `frame-ancestors 'none'` | Clickjacking protection (also sent as `X-Frame-Options: DENY`). |
+| `base-uri 'none'` / `form-action 'self'` | Stops an injected `<base>` or `<form>` from redirecting requests or credentials. |
+
+### The script hash is a compile-time constant
+
+`DASHBOARD_CSP` is a `const`. `const fn`s in `src/api/admin.rs` find the `<script>…</script>`
+body in the embedded HTML, compute its SHA-256 and base64-encode it at compile time. There is
+no lazy initialisation or runtime cache, so:
+
+- the hash always matches the markup compiled into the same binary;
+- editing `admin_dashboard.html` changes the policy in the same build, with no further step;
+- a page with no inline `<script>` fails the build rather than serving a broken policy.
+
+The page must keep exactly **one** inline `<script>` element written as `<script>` with no
+attributes. If a second script is ever needed, extend the constant to hash each one. Do not
+fall back to `'unsafe-inline'`.
+
+Coverage: unit tests in `src/api/admin.rs` check the `const` SHA-256 against known vectors and
+against the `sha2` crate. `tests/admin_guard.rs` checks that the header on a real `GET /admin`
+response pins the hash of the script in that same response body.

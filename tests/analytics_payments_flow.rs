@@ -563,6 +563,123 @@ async fn analytics_payments_empty_range_returns_empty_arrays() {
     assert!(summary.is_empty(), "summary must be empty: {body}");
 }
 
+// ---------------------------------------------------------------------------
+// GET /analytics/payments/summary (issue #1593)
+// ---------------------------------------------------------------------------
+
+/// The summary endpoint requires authentication like the rest of analytics.
+#[tokio::test]
+async fn analytics_payments_summary_requires_auth() {
+    let (app, _db) = app().await;
+
+    let (status, body) =
+        common::send(app, "GET", "/analytics/payments/summary", None, None).await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// The summary rolls confirmed payments up per asset over the `from`/`to`
+/// window: overall count, per-asset volume and count, and per-day rows.
+/// Non-confirmed payments and payments outside the window are excluded.
+#[tokio::test]
+async fn analytics_payments_summary_totals_per_asset() {
+    let (app, db) = app().await;
+    let (token, merchant_id, wallet_id) =
+        merchant_with_wallet(&app, &db, "analytics_summary_endpoint").await;
+
+    // In window: XLM 10M + 5M (2 days ago), XLM 7M (1 day ago), cNGN 30M (1 day ago).
+    for (amount, asset, days_ago) in [
+        (10_000_000, "XLM", 2),
+        (5_000_000, "XLM", 2),
+        (7_000_000, "XLM", 1),
+        (30_000_000, "cNGN", 1),
+    ] {
+        seed_payment(&db, &merchant_id, &wallet_id, "confirmed", amount, asset, days_ago).await;
+    }
+    // Excluded: not confirmed, and confirmed but before `from`.
+    seed_payment(&db, &merchant_id, &wallet_id, "verified", 99_000_000, "XLM", 1).await;
+    seed_payment(&db, &merchant_id, &wallet_id, "confirmed", 99_000_000, "XLM", 10).await;
+
+    let uri = format!(
+        "/analytics/payments/summary?from={}&to={}",
+        expected_date(3),
+        expected_date(0)
+    );
+    let (status, body) = common::send(app, "GET", &uri, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "unexpected error: {body}");
+
+    assert_eq!(body["from"].as_str(), Some(expected_date(3).as_str()));
+    assert_eq!(body["to"].as_str(), Some(expected_date(0).as_str()));
+    assert_eq!(body["count"].as_i64(), Some(4), "{body}");
+
+    let assets = body["assets"].as_array().expect("assets must be an array");
+    assert_eq!(assets.len(), 2, "expected XLM and cNGN: {body}");
+
+    // Largest volume first: cNGN (30M) before XLM (22M).
+    let cngn = &assets[0];
+    assert_eq!(cngn["asset"], "cNGN");
+    assert_eq!(cngn["total_stroops"].as_i64(), Some(30_000_000));
+    assert_eq!(cngn["count"].as_i64(), Some(1));
+    assert_eq!(cngn["days"].as_array().unwrap().len(), 1);
+
+    let xlm = &assets[1];
+    assert_eq!(xlm["asset"], "XLM");
+    assert_eq!(xlm["total_stroops"].as_i64(), Some(22_000_000));
+    assert_eq!(xlm["count"].as_i64(), Some(3));
+    let days = xlm["days"].as_array().expect("days must be an array");
+    assert_eq!(days.len(), 2, "{body}");
+    assert_eq!(days[0]["date"].as_str(), Some(expected_date(2).as_str()));
+    assert_eq!(days[0]["total_stroops"].as_i64(), Some(15_000_000));
+    assert_eq!(days[0]["count"].as_i64(), Some(2));
+    assert_eq!(days[1]["date"].as_str(), Some(expected_date(1).as_str()));
+    assert_eq!(days[1]["total_stroops"].as_i64(), Some(7_000_000));
+    assert_eq!(days[1]["count"].as_i64(), Some(1));
+}
+
+/// A window with no confirmed payments returns a zero count and an empty
+/// (never null) `assets` array.
+#[tokio::test]
+async fn analytics_payments_summary_empty_window() {
+    let (app, db) = app().await;
+    let (token, merchant_id, wallet_id) =
+        merchant_with_wallet(&app, &db, "analytics_summary_empty").await;
+    seed_payment(&db, &merchant_id, &wallet_id, "confirmed", 10_000_000, "XLM", 1).await;
+
+    let (status, body) = common::send(
+        app,
+        "GET",
+        "/analytics/payments/summary?from=2020-01-01&to=2020-01-31",
+        Some(&token),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "unexpected error: {body}");
+    assert_eq!(body["count"].as_i64(), Some(0), "{body}");
+    let assets = body["assets"]
+        .as_array()
+        .expect("assets must be an array, not null");
+    assert!(assets.is_empty(), "{body}");
+}
+
+/// The summary shares the analytics window validation.
+#[tokio::test]
+async fn analytics_payments_summary_rejects_invalid_window() {
+    let (app, _db) = app().await;
+    let (token, _merchant_id) = common::ensure_merchant(&app, "analytics_summary_param").await;
+
+    for query in [
+        "from=2026-10-19&to=2026-09-01",
+        "from=2025-10-14&to=2026-10-19",
+        "from=not-a-date",
+    ] {
+        let uri = format!("/analytics/payments/summary?{query}");
+        let (status, body) = common::send(app.clone(), "GET", &uri, Some(&token), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["code"], "INVALID_PARAMETERS", "{query}");
+    }
+}
+
 /// Format the UTC date `days_ago` days before today as `YYYY-MM-DD`.
 fn expected_date(days_ago: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::days(days_ago))
