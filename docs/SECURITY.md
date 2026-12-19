@@ -46,3 +46,24 @@ fixed dummy hash before returning the generic `401 Unauthorized` response. This 
 response timing for "unknown email" and "wrong password" indistinguishable at the HTTP
 level, so timing measurements cannot be used to enumerate accounts. All failure modes return
 the same status and body.
+
+## Admin dashboard caching (`GET /admin`)
+
+The dashboard shell is served without authentication on purpose: it is static
+markup plus one inline `<script>`, with no data baked in, and every data call it
+makes goes through the `AdminUser`-guarded JSON routes.
+
+Its CSP allows that inline script only by its SHA-256 hash. If a reverse proxy
+or CDN kept a copy of the page, a security fix to the script could be undone:
+the cache would keep serving the old script after the fix ships. To prevent
+that, the response is sent with:
+
+- `Cache-Control: no-store`, so no shared or private cache stores the page.
+- A strong `ETag` that is the SHA-256 of the page. The ETag changes whenever
+  the inline script (and so its CSP hash) changes. A client that revalidates
+  with `If-None-Match` gets `304 Not Modified` while the page is unchanged.
+  `no-store` still applies, so this matters only to clients that revalidate
+  without storing the page.
+
+`tests/admin_guard.rs` checks both headers. Any change to how `/admin` is
+served must keep `no-store`.
