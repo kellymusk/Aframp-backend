@@ -178,6 +178,18 @@ pub async fn send_with_headers(
     (status, json)
 }
 
+/// Like [`send_with_headers`], but also hands back the response headers.
+pub async fn send_request_with_response_headers(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value, axum::http::HeaderMap) {
+    send_request(app, method, uri, token, body, headers).await
+}
+
 async fn send_request(
     app: Router,
     method: &str,

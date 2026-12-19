@@ -267,6 +267,160 @@ pub async fn payment_requests_by_merchant(
     .await
 }
 
+
+/// Keyset-paginated variant of [`payment_requests_by_merchant`]. Orders by
+/// `(created_at, id)` DESC so concurrent inserts can't shift rows across
+/// pages the way an OFFSET-based scan can. `status` filters on the status the
+/// API reports (see [`effective_status`]), so `expired` and `cancelled` match
+/// requests whose stored row still says `pending`.
+pub async fn payment_requests_by_merchant_cursor(
+    db: &PgPool,
+    merchant_id: Uuid,
+    limit: i64,
+    cursor: Option<crate::pagination::Cursor>,
+    include_cancelled: bool,
+    status: Option<&str>,
+) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequestWithWallet>(&format!(
+        "SELECT {PR_WALLET_COLS}
+           FROM payment_requests pr
+           JOIN wallets w ON w.id = pr.wallet_id
+          WHERE pr.merchant_id = $1
+            AND ($2 OR pr.cancelled_at IS NULL)
+            AND ($3::timestamptz IS NULL OR (pr.created_at, pr.id) < ($3, $4::uuid))
+            AND ($5::text IS NULL OR
+                 CASE WHEN pr.cancelled_at IS NOT NULL THEN 'cancelled'
+                      WHEN pr.status = 'pending' AND pr.expires_at < now() THEN 'expired'
+                      ELSE pr.status END = $5)
+          ORDER BY pr.created_at DESC, pr.id DESC
+          LIMIT $6"
+    ))
+    .bind(merchant_id)
+    .bind(include_cancelled)
+    .bind(cursor.as_ref().map(|c| c.created_at))
+    .bind(cursor.as_ref().map(|c| c.id))
+    .bind(status)
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await
+}
+
+/// Cheap fingerprint of a merchant's payment requests, used to build the
+/// `GET /payment-requests` ETag without loading or serialising any rows (see
+/// `docs/proposals/1446-cheap-etag-payment-requests.md`).
+///
+/// * `max_updated_at` changes whenever a row is created or mutated (every
+///   write path bumps `updated_at`).
+/// * `max_cancelled_at` also catches a cancel, in case a write path forgets
+///   to bump `updated_at`.
+/// * `total` catches hard deletes by the cleanup job.
+/// * `lapsed` counts pending rows whose expiry has passed: expiry is a
+///   read-time state (see [`effective_status`]), so a request going stale
+///   changes the response without touching the row.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ListFingerprint {
+    pub max_updated_at: Option<DateTime<Utc>>,
+    pub max_cancelled_at: Option<DateTime<Utc>>,
+    pub total: i64,
+    pub lapsed: i64,
+}
+
+#[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id))]
+pub async fn list_fingerprint(
+    db: &PgPool,
+    merchant_id: Uuid,
+) -> Result<ListFingerprint, sqlx::Error> {
+    sqlx::query_as::<_, ListFingerprint>(
+        "SELECT MAX(updated_at)   AS max_updated_at,
+                MAX(cancelled_at) AS max_cancelled_at,
+                COUNT(*)          AS total,
+                COUNT(*) FILTER (WHERE status = 'pending'
+                                   AND cancelled_at IS NULL
+                                   AND expires_at < now()) AS lapsed
+           FROM payment_requests
+          WHERE merchant_id = $1",
+    )
+    .bind(merchant_id)
+    .fetch_one(db)
+    .await
+}
+
+#[tracing::instrument(skip_all, err, fields(payment_request_id = %id))]
+pub async fn payment_request_by_id(
+    db: &PgPool,
+    id: Uuid,
+) -> Result<Option<PaymentRequest>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequest>(&format!(
+        "SELECT {PR_COLS} FROM payment_requests WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExpireError {
+    #[error("payment request not found")]
+    NotFound,
+    #[error("only a pending payment request can be expired")]
+    NotPending,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Ends a pending request now, merchant-scoped — e.g. the customer abandoned
+/// the session and the merchant wants a fresh QR without waiting out the TTL.
+/// Expiry stays a read-time state (see [`effective_status`]); this just moves
+/// `expires_at` to now, so the row reads `expired` from here on and can no
+/// longer be matched by a late deposit.
+pub async fn expire(
+    db: &PgPool,
+    id: Uuid,
+    merchant_id: Uuid,
+) -> Result<PaymentRequest, ExpireError> {
+    let updated = sqlx::query_as::<_, PaymentRequest>(&format!(
+        "UPDATE payment_requests
+            SET expires_at = now(), updated_at = now()
+          WHERE id = $1 AND merchant_id = $2
+            AND status = 'pending' AND expires_at > now() AND cancelled_at IS NULL
+      RETURNING {PR_COLS}"
+    ))
+    .bind(id)
+    .bind(merchant_id)
+    .fetch_optional(db)
+    .await?;
+    if let Some(pr) = updated {
+        return Ok(pr);
+    }
+    // Distinguish "not yours / missing" from "not pending" for the caller.
+    match payment_request_by_id(db, id).await? {
+        Some(pr) if pr.merchant_id == merchant_id => Err(ExpireError::NotPending),
+        _ => Err(ExpireError::NotFound),
+    }
+}
+
+/// Soft-delete: sets `cancelled_at` for a request owned by `merchant_id`.
+/// Returns the updated row, or `None` if it does not exist / is not owned /
+/// was already cancelled.
+pub async fn cancel_payment_request(
+    db: &PgPool,
+    id: Uuid,
+    merchant_id: Uuid,
+) -> Result<Option<PaymentRequest>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequest>(&format!(
+        "UPDATE payment_requests
+            SET cancelled_at = now(), updated_at = now()
+          WHERE id = $1
+            AND merchant_id = $2
+            AND cancelled_at IS NULL
+      RETURNING {PR_COLS}"
+    ))
+    .bind(id)
+    .bind(merchant_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Finds a pending payment request by wallet address and memo, matching the
 /// asset in canonical form so a request stored as `native` still matches an
 /// incoming `XLM` deposit (and vice versa).
@@ -294,6 +448,3 @@ pub async fn find_pending_by_wallet_and_memo(
     .fetch_optional(db)
     .await
 }
-         
-
-/* … truncated 6774 chars — edit only what you need near the top … */

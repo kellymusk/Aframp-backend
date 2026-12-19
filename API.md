@@ -676,7 +676,7 @@ Query: `?limit=` (default 50, clamped 1–200) and `?cursor=` (see [Pagination](
 
 `200` → `{ "data": [ …objects above… ], "next_cursor": "…" | null }`.
 
-**Supports `ETag`/`If-None-Match`.** The response carries an `ETag` header hashed from the payload. Send it back as `If-None-Match` on the next poll; an unchanged result comes back as `304 Not Modified` with an empty body instead of the full array.
+**Supports `ETag`/`If-None-Match`.** The response carries a weak `ETag` (`W/"…"`). Send it back as `If-None-Match` on the next poll; an unchanged result comes back as `304 Not Modified` with an empty body instead of the full array. See [Caching](#caching-get-payment-requests) below.
 
 ### `GET /payment-requests/{id}`
 **No auth** — deliberately public, so a customer's device can read a request before paying.
@@ -1225,7 +1225,26 @@ Worth knowing before you design around them:
 
 ## Caching (`GET /payment-requests`)
 
-Responses carry an `ETag`. Send it back as `If-None-Match`; if the page is unchanged the server returns `304 Not Modified` with no body. Today the ETag is a hash of the full page, so the database query still runs on a `304` — it saves bandwidth, not server work. See `docs/proposals/1446-cheap-etag-payment-requests.md`.
+Responses carry a weak `ETag` and `Cache-Control: private, no-cache`. Send the ETag back as `If-None-Match`; if nothing changed the server returns `304 Not Modified` with no body.
+
+The ETag is derived from one cheap aggregate over the merchant's payment requests, computed **before** the page query runs, so a `304` skips the page query and JSON serialisation as well as the bandwidth (`docs/proposals/1446-cheap-etag-payment-requests.md`, #1605). It is built from:
+
+- the latest `updated_at` across the merchant's requests (bumped on create, expire, cancel and payment),
+- the latest `cancelled_at`,
+- the number of requests (so a hard delete by the cleanup job changes it),
+- the number of `pending` requests whose `expires_at` has passed (expiry is computed at read time, so a request lapsing changes the response without changing the row),
+- a hash of the query parameters (`limit`, `cursor`, `include_cancelled`, `status`), so each page and filter has its own ETag.
+
+The tag is weak (`W/"…"`) because it describes the data, not the exact response bytes. Any change to the merchant's requests changes the ETag for every page, so a `304` is never served for stale data; at worst a page whose rows didn't change is re-sent in full.
+
+```js
+let etag = null;
+const res = await fetch(`${API}/payment-requests?limit=50`, {
+  headers: { Authorization: `Bearer ${token}`, ...(etag && { 'If-None-Match': etag }) },
+});
+if (res.status === 304) { /* keep the list you already have */ }
+else { etag = res.headers.get('ETag'); render(await res.json()); }
+```
 
 ## Webhook delivery timing
 
