@@ -266,8 +266,13 @@ impl From<crate::services::payment_requests::PaymentRequestError> for (StatusCod
     fn from(err: crate::services::payment_requests::PaymentRequestError) -> Self {
         use crate::services::payment_requests::PaymentRequestError;
         match err {
-            PaymentRequestError::InvalidAmount => {
-                bad_request(ErrorCode::InvalidAmount, "amount_stroops must be positive")
+            // Same text as the service-layer error (its `Display`), tagged
+            // with the field so clients can map it back to the form input.
+            PaymentRequestError::InvalidAmount | PaymentRequestError::InvalidPrecision(_) => {
+                let (status, Json(mut body)) =
+                    bad_request(ErrorCode::InvalidAmount, &err.to_string());
+                body.field = Some("amount_stroops".into());
+                (status, Json(body))
             }
             PaymentRequestError::InvalidExpiry => {
                 bad_request_field("expires_in_secs", "must be between 60 and 86400")
@@ -284,6 +289,18 @@ impl From<crate::services::payment_requests::PaymentRequestError> for (StatusCod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_amount_api_message_matches_service_error() {
+        use crate::services::payment_requests::{PaymentRequestError, AMOUNT_NOT_POSITIVE_MSG};
+        let service_msg = PaymentRequestError::InvalidAmount.to_string();
+        let (status, Json(body)) =
+            <(StatusCode, Json<ApiError>)>::from(PaymentRequestError::InvalidAmount);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, service_msg);
+        assert_eq!(body.error, AMOUNT_NOT_POSITIVE_MSG);
+        assert_eq!(body.field.as_deref(), Some("amount_stroops"));
+    }
 
     /// Serialize the JSON body of an error response to a pretty string for
     /// snapshotting. This captures the exact wire shape `{ error, code, field? }`

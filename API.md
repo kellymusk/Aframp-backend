@@ -137,6 +137,8 @@ sequenceDiagram
 | OTP send per phone | 5 per hour | `429 TOO_MANY_REQUESTS` | `Retry-After: <secs>` |
 | Wrong OTP guesses | 5 per challenge | `400 OTP_LOCKED` (challenge dead) | — |
 | Code validity window | 10 minutes | `400 OTP_EXPIRED` | — |
+| `POST /login` per client IP | 20 per 15 minutes | `429 TOO_MANY_REQUESTS` | `Retry-After: <secs>` |
+| `GET /payment-requests/{id}/status` per client IP | 60 per minute | `429 TOO_MANY_REQUESTS` | `Retry-After: <secs>` |
 
 When a `429` response is returned, the `Retry-After` header value is the number
 of **whole seconds** the client should wait before retrying. Always read this
@@ -413,6 +415,34 @@ Errors: `400` `OTP_INVALID` (wrong code — 5 wrong guesses and the challenge is
 ### `POST /auth/refresh`
 Auth required (bearer or session cookie; the token must not have expired). Returns a new token with the same body shape as `/verify-otp` and resets the session cookie. The new token expires 24h from now, but never more than 7 days after the original login; past that point this returns `401` ("session can no longer be refreshed; log in again"). Refresh doesn't revoke the old token — it stays valid until its own `exp`.
 
+OpenAPI: [`POST /auth/refresh`](openapi.yaml) (`paths./auth/refresh`).
+
+**Request:** no body and no query parameters. Send the current token as `Authorization: Bearer <token>` or let the browser send the `aframp_session` cookie.
+
+```
+POST /auth/refresh
+Authorization: Bearer eyJhbGciOi...
+```
+
+`200` → `AuthResponse`, plus `Set-Cookie: aframp_session=<new token>`:
+```json
+{
+  "token": "eyJhbGciOi...",
+  "user_id": "2c5e0ee2-7f87-4efb-b1c9-d7e1b3ee0eeb",
+  "merchant_id": "6a91d75c-8c41-4fa5-b10b-6eb8cda8ac0a"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `token` | string | The new JWT. Expires 24h from now, capped at 7 days after the original login. |
+| `user_id` | string (UUID) | The signed-in user. |
+| `merchant_id` | string (UUID) \| null | The user's merchant; `null` for an account with no merchant. |
+
+| Status | Code | When |
+|--------|------|------|
+| `401` | `INVALID_CREDENTIALS` | Missing, malformed, expired or revoked token, or the session is more than 7 days past the original login. |
+
 ### `POST /auth/change-password`
 Auth required (bearer or session cookie).
 
@@ -538,10 +568,58 @@ Auth required. Deletes the signed-in account (right to erasure under GDPR / NDPA
 
 **Data retention:** deletion is a soft delete. Personal data on the account is erased in place — email becomes `deleted-<id>@deleted.invalid`, name becomes "Deleted user", the phone number and password hash are cleared — and pending OTP challenges are removed. Financial records (payments, payment requests, withdrawals, wallets, balances) are kept, still linked to the anonymized account, because they're needed for the audit trail; withdrawal records keep the bank details they were paid out to for the same reason.
 ### `GET /me/sessions` *(proposed)*
-Auth required. Lists the caller's active (unexpired, unrevoked) sessions: `jti`, `issued_at`, `expires_at`, `user_agent`, `ip`, and `current` (true for the token making the request). See [docs/proposals/1438-me-sessions.md](docs/proposals/1438-me-sessions.md).
+> **Status:** proposed contract, not yet served. See [docs/proposals/1438-me-sessions.md](docs/proposals/1438-me-sessions.md).
+
+Auth required (bearer or session cookie). Lists the caller's active (unexpired, unrevoked) sessions so a user can spot and sign out a device they don't recognise.
+
+OpenAPI: `paths./me/sessions` → `get`.
+
+**Request:** no body and no query parameters.
+
+`200` → a JSON array (not paginated):
+```json
+[
+  {
+    "jti": "5b0e6c1e-3f0a-4a77-9d1b-2f6a1c4d8e90",
+    "issued_at": "2026-08-13T09:02:11Z",
+    "expires_at": "2026-08-14T09:02:11Z",
+    "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)",
+    "ip": "203.0.113.7",
+    "current": true
+  }
+]
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `jti` | string | The token id. Pass it to `DELETE /me/sessions/{jti}` to revoke the session. |
+| `issued_at` | string (RFC 3339) | When the token was issued. |
+| `expires_at` | string (RFC 3339) | When the token stops being accepted. |
+| `user_agent` | string \| null | `User-Agent` seen when the session was created, if recorded. |
+| `ip` | string \| null | Client IP seen when the session was created, if recorded. |
+| `current` | boolean | `true` for the token making this request. |
+
+| Status | Code | When |
+|--------|------|------|
+| `401` | `INVALID_CREDENTIALS` | Missing, expired or revoked token. |
 
 ### `DELETE /me/sessions/{jti}` *(proposed)*
-Auth required. Revokes one of the caller's sessions by adding its `jti` to `revoked_tokens`. Returns `204`; any later request with that token returns `401`. Returns `404` if the `jti` isn't an active session of the caller.
+> **Status:** proposed contract, not yet served.
+
+Auth required. Revokes one of the caller's sessions by adding its `jti` to `revoked_tokens`.
+
+OpenAPI: `paths./me/sessions/{jti}` → `delete`.
+
+| Parameter | In | Type | Description |
+|-----------|----|------|-------------|
+| `jti` | path | string | Token id from `GET /me/sessions`. |
+
+`204` → no body; any later request with that token returns `401`.
+
+| Status | Code | When |
+|--------|------|------|
+| `401` | `INVALID_CREDENTIALS` | Missing, expired or revoked token. |
+| `404` | — | The `jti` isn't an active session of the caller. |
 
 ## API keys
 
@@ -711,6 +789,8 @@ Uses the same `effective_status` rules as the full GET (overdue `pending` → `e
 Deposit detection still runs on a timer (`STELLAR_POLL_INTERVAL_SECS`, default 60s), so expect up to ~60s of latency after on-chain confirmation. Poll every 3–5s.
 
 `404` if the id doesn't exist.
+
+**Rate limit:** 60 requests per minute per client IP, to stop request ids being scraped. Over the limit the endpoint returns `429 TOO_MANY_REQUESTS` with `retry_after_secs` in the body and a `Retry-After` header. The recommended 5–10s poll interval stays far below the limit.
 
 #### Payment Request Polling
 
@@ -1071,9 +1151,46 @@ Errors: `400 INVALID_PARAMETERS` for a malformed `q` or `cursor`; `403 FORBIDDEN
 
 ### `GET /admin/webhooks/health`
 
-Admin only (`is_admin`). Lists merchants whose webhook endpoint looks unreachable, so the operator can be alerted instead of discovering it from support tickets.
+Admin only (admin bearer token or admin session cookie; roles `super_admin` and `support`). Lists merchants whose webhook endpoint looks unreachable, so the operator can alert them before they silently miss `payment.confirmed` notifications.
 
-A merchant is listed when its **most recent consecutive failed deliveries** reach the threshold: the endpoint is queried for `webhook_deliveries` rows with `status = 'failed'` and the merchant is included when it has **more than 5 consecutive failures** (i.e. 6 or more in a row, counting back from the latest delivery; a single `delivered` row resets the streak). The threshold is configurable server-side via `WEBHOOK_HEALTH_FAILURE_THRESHOLD` and defaults to `5`.
+OpenAPI: `paths./admin/webhooks/health` → `get`; row schema `components.schemas.AdminWebhookHealthRow`.
+
+**Request:** no body and no query parameters.
+
+A merchant is listed when its **most recent deliveries** in `webhook_deliveries` are a run of `status = 'failed'` rows at or above the consecutive-failure threshold (default `5`; counting back from the latest delivery, a single successful delivery resets the streak). Healthy merchants are omitted rather than returned with a zero count. Rows are ordered by `consecutive_failures` descending, so the worst-off merchant comes first.
+
+`200` → a JSON array of `AdminWebhookHealthRow` (empty when every merchant's webhook is healthy):
+```json
+[
+  {
+    "merchant_id": "6a91d75c-8c41-4fa5-b10b-6eb8cda8ac0a",
+    "merchant_name": "Shop Name",
+    "url": "https://merchant.example.com/webhooks/aframp",
+    "consecutive_failures": 7,
+    "last_failed_at": "2026-08-13T17:10:52.853489Z",
+    "last_status_code": 503
+  }
+]
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `merchant_id` | string (UUID) | The affected merchant. |
+| `merchant_name` | string | Display name for the admin dashboard. |
+| `url` | string (URI) | The merchant's registered webhook URL that is failing. |
+| `consecutive_failures` | integer (≥ 1) | Number of most recent deliveries that failed back to back. |
+| `last_failed_at` | string (RFC 3339) | When the most recent failed delivery was attempted. |
+| `last_status_code` | integer \| null | HTTP status the endpoint returned on the last attempt, or `null` if none (e.g. connection refused, timeout). |
+
+This endpoint is read-only — it does not retry deliveries; a merchant's endpoint recovers on its own once it starts returning `2xx`.
+
+| Status | Code | When |
+|--------|------|------|
+| `401` | `INVALID_CREDENTIALS` | Missing, malformed or expired token. |
+| `403` | `FORBIDDEN` | Authenticated, but not an admin with access to merchant data. |
+
+See [`docs/proposals/1484-webhook-health-check.md`](docs/proposals/1484-webhook-health-check.md).
+
 ### `GET /admin/overview`
 
 Auth required (admin only — `403 FORBIDDEN` for a non-admin). Dashboard summary of platform-wide totals.
@@ -1081,18 +1198,6 @@ Auth required (admin only — `403 FORBIDDEN` for a non-admin). Dashboard summar
 `200` →
 ```json
 {
-  "threshold": 5,
-  "data": [
-    {
-      "merchant_id": "6a91d75c-8c41-4fa5-b10b-6eb8cda8ac0a",
-      "merchant_name": "Shop Name",
-      "webhook_url": "https://merchant.example.com/webhooks/aframp",
-      "consecutive_failures": 7,
-      "last_failure_at": "2026-08-13T17:10:52.853489Z",
-      "last_success_at": "2026-08-13T09:02:11.000000Z",
-      "last_error": "connection refused"
-    }
-  ]
   "merchant_count": 42,
   "user_count": 57,
   "wallet_count": 31,
@@ -1104,19 +1209,6 @@ Auth required (admin only — `403 FORBIDDEN` for a non-admin). Dashboard summar
 ```
 
 | Field | Type | Description |
-|-------|------|-------------|
-| `threshold` | integer | The consecutive-failure count a merchant must exceed to be listed. |
-| `merchant_id` | string (UUID) | The affected merchant. |
-| `merchant_name` | string | Display name for the admin dashboard. |
-| `webhook_url` | string \| null | The endpoint that is failing; `null` if the merchant has no URL configured. |
-| `consecutive_failures` | integer | Length of the current failure streak. |
-| `last_failure_at` | string (RFC 3339) | When the most recent failed delivery was attempted. |
-| `last_success_at` | string (RFC 3339) \| null | Most recent successful delivery, or `null` if the endpoint has never succeeded. |
-| `last_error` | string \| null | The most recent delivery error, for triage. |
-
-The list is ordered by `consecutive_failures` descending, so the worst-off merchant comes first. An empty `data` array means every merchant's webhook is healthy. This endpoint is read-only — it does not retry deliveries; a merchant's endpoint recovers on its own once it starts returning `2xx`.
-
-Errors: `403 FORBIDDEN` for a non-admin caller. See `docs/proposals/1484-webhook-health-check.md`.
 |---|---|---|
 | `merchant_count` | integer | Number of merchants on the platform. |
 | `user_count` | integer | Number of user accounts. |
@@ -1127,6 +1219,55 @@ Errors: `403 FORBIDDEN` for a non-admin caller. See `docs/proposals/1484-webhook
 | `withdrawal_total_stroops` | integer | Sum of withdrawal amounts, in stroops. |
 
 See [`docs/proposals/1262-stellar-wallet-count.md`](docs/proposals/1262-stellar-wallet-count.md).
+
+---
+
+### `GET /analytics` *(proposed)*
+
+> **Status:** proposed contract only — this endpoint is **not currently served** (`x-implementation-status: planned` in `openapi.yaml`). Use [`GET /analytics/payments`](#get-analyticspayments) for the implemented contract.
+
+Auth required (bearer or session cookie), merchant-scoped: results only ever cover the caller's own merchant.
+
+OpenAPI: `paths./analytics` → `get`; response schema `components.schemas.AnalyticsResponse`.
+
+| Parameter | In | Required | Type | Description |
+|-----------|----|----------|------|-------------|
+| `period` | query | yes | `7d` \| `30d` \| `90d` | Look-back window, ending today (UTC). |
+
+```
+GET /analytics?period=7d
+```
+
+`200` →
+```json
+{
+  "period": "7d",
+  "daily": [
+    {
+      "date": "2026-08-13",
+      "payment_count": 12,
+      "volume_by_asset": { "XLM": 1250000000, "CNGN": 500000000 }
+    }
+  ],
+  "total_paid_requests": 10,
+  "success_rate": 0.8333
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `period` | string | The requested period, echoed back. |
+| `daily` | array | One entry per UTC date in the period. |
+| `daily[].date` | string (date) | UTC calendar date. |
+| `daily[].payment_count` | integer (≥ 0) | Confirmed payments on that date. |
+| `daily[].volume_by_asset` | object | Confirmed payment volume per asset code, in **stroops** (integers). |
+| `total_paid_requests` | integer (≥ 0) | Payment requests created in the period that reached `paid`. |
+| `success_rate` | number (0–1) | Paid requests divided by all requests created in the period. |
+
+| Status | Code | When |
+|--------|------|------|
+| `400` | `INVALID_PARAMETERS` | `period` missing or not one of `7d`, `30d`, `90d`. |
+| `401` | `INVALID_CREDENTIALS` | Missing or expired token. |
 
 ---
 
