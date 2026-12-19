@@ -46,3 +46,21 @@ fixed dummy hash before returning the generic `401 Unauthorized` response. This 
 response timing for "unknown email" and "wrong password" indistinguishable at the HTTP
 level, so timing measurements cannot be used to enumerate accounts. All failure modes return
 the same status and body.
+
+## OTP challenge retention
+
+Rows in `otp_challenges` can hold PII: the pending email, name, phone number
+and, for signups, the Argon2 hash of the password the user chose before
+verifying. They are kept only as long as they are useful:
+
+- A challenge that has been **consumed** or has **expired** becomes eligible
+  for deletion once it is **24 hours old** (`created_at`).
+- `services::otp::purge_stale_challenges` hard-deletes every eligible row.
+- The server runs that purge in a background task at startup and then
+  **every hour** (`spawn_otp_challenge_purge` in `src/main.rs`), logging the
+  number of rows removed (`purged stale otp_challenges rows`, field `purged`).
+  A failed purge is logged at `error` and retried on the next tick.
+
+So no terminal challenge outlives its 24-hour window by more than about an
+hour while the service is running. Challenges that are still live (not yet
+consumed and not yet expired) are never purged.

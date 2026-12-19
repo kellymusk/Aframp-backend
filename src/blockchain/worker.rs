@@ -35,6 +35,7 @@ pub async fn run(
             &listener,
             min_confirmations,
             Some(state.webhook_secret.as_str()),
+            state.deposit_anomaly_thresholds,
         )
         .instrument(span.clone())
         .await;
@@ -54,8 +55,8 @@ pub async fn run(
 }
 
 /// Polls the blockchain listener once and processes any detected deposits,
-/// crediting them after a single confirmation (see
-/// [`poll_once_with_confirmations`]).
+/// crediting them after a single confirmation and flagging anomalies with the
+/// default [`DepositAnomalyThresholds`] (see [`poll_once_with_confirmations`]).
 ///
 /// Generic over [`BlockchainListener`] so tests can inject a mock listener
 /// (e.g. to simulate a fake deposit) without hitting a real chain.
@@ -63,18 +64,22 @@ pub async fn poll_once<L: BlockchainListener + ?Sized>(
     db: &PgPool,
     listener: &L,
 ) -> Result<(), String> {
-    poll_once_with_confirmations(db, listener, 1, None).await
+    poll_once_with_confirmations(db, listener, 1, None, DepositAnomalyThresholds::default())
+        .await
 }
 
 /// One poll pass: record newly detected deposits (credited to `pending`),
 /// then promote deposits that have waited `min_confirmations` passes to
-/// `available` (`STELLAR_MIN_CONFIRMATIONS`).
+/// `available` (`STELLAR_MIN_CONFIRMATIONS`). Newly recorded deposits are
+/// checked against `anomaly_thresholds` (normally
+/// [`AppState::deposit_anomaly_thresholds`]).
 #[tracing::instrument(skip_all, err)]
 pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
     db: &PgPool,
     listener: &L,
     min_confirmations: i32,
     webhook_secret: Option<&str>,
+    anomaly_thresholds: DepositAnomalyThresholds,
 ) -> Result<(), String> {
     // Deposits already waiting gain a confirmation for this pass; new ones
     // recorded below start at one.
@@ -97,7 +102,7 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
     for result in results {
         let mut all_processed = true;
         for deposit in result.deposits {
-            if let Err(err) = process_deposit(db, deposit).await {
+            if let Err(err) = process_deposit(db, deposit, anomaly_thresholds).await {
                 all_processed = false;
                 tracing::warn!(error = %err, "failed to process deposit");
             }
@@ -182,8 +187,10 @@ fn webhook_http_client() -> &'static reqwest::Client {
 }
 
 /// Sizes above which a deposit is flagged for review (it is still credited).
-/// Raw stroops, compared per asset.
-#[derive(Debug, Clone, Copy)]
+/// Raw stroops, compared per asset. Configured at startup from
+/// `MAX_SINGLE_DEPOSIT_STROOPS` / `MAX_HOURLY_DEPOSIT_STROOPS` and carried on
+/// [`AppState::deposit_anomaly_thresholds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepositAnomalyThresholds {
     pub max_single_stroops: i64,
     pub max_hourly_stroops: i64,
@@ -198,18 +205,6 @@ impl Default for DepositAnomalyThresholds {
     }
 }
 
-static ANOMALY_THRESHOLDS: std::sync::OnceLock<DepositAnomalyThresholds> =
-    std::sync::OnceLock::new();
-
-/// Sets the thresholds from config at startup; later calls are ignored.
-pub fn set_anomaly_thresholds(thresholds: DepositAnomalyThresholds) {
-    let _ = ANOMALY_THRESHOLDS.set(thresholds);
-}
-
-fn anomaly_thresholds() -> DepositAnomalyThresholds {
-    ANOMALY_THRESHOLDS.get().copied().unwrap_or_default()
-}
-
 /// Flags (and logs at warn) a freshly recorded deposit that is unusually
 /// large on its own or pushes the merchant's last-hour total over the limit.
 async fn flag_if_anomalous(
@@ -217,8 +212,8 @@ async fn flag_if_anomalous(
     payment_id: uuid::Uuid,
     merchant_id: uuid::Uuid,
     d: &DetectedDeposit,
+    limits: DepositAnomalyThresholds,
 ) -> Result<(), String> {
-    let limits = anomaly_thresholds();
     let hourly = payments::deposits_in_last_hour(db, merchant_id, &d.asset)
         .await
         .map_err(|e| e.to_string())?;
@@ -266,7 +261,11 @@ fn same_asset(a: &str, b: &str) -> bool {
 
 /// Processes a single detected deposit: records it, credits the wallet, and
 /// settles any matching pending payment request.
-async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> {
+async fn process_deposit(
+    db: &PgPool,
+    d: DetectedDeposit,
+    anomaly_thresholds: DepositAnomalyThresholds,
+) -> Result<(), String> {
     let wallet = wallets::find_by_address(db, &d.address)
         .await
         .map_err(|e| e.to_string())?;
@@ -302,7 +301,7 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?;
 
-    flag_if_anomalous(db, payment.id, wallet.merchant_id, &d).await?;
+    flag_if_anomalous(db, payment.id, wallet.merchant_id, &d, anomaly_thresholds).await?;
 
     // Settle a matching pending payment request. The request may have been
     // created with `asset = 'native'` while Horizon reports `XLM`, so match
