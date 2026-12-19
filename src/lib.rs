@@ -16,7 +16,8 @@ pub mod validation;
 
 pub use auth::cookie::{CookieConfig, SameSite};
 pub use config::{
-    AppConfig, OtpProviderKind, SecretBytes, SecretString, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    AppConfig, Config, OtpProviderKind, SecretBytes, SecretString, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    REQUIRED_VARS, TERMII_REQUIRED_VARS,
 };
 
 use sqlx::{postgres::PgPoolOptions, PgPool};

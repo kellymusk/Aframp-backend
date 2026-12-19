@@ -155,7 +155,45 @@ pub struct AppConfig {
     pub daily_withdrawal_limit_stroops: Option<i64>,
 }
 
+/// The validated, typed process configuration. Every environment variable the
+/// server reads is parsed into a field here by [`AppConfig::from_env`] at
+/// startup; nothing else should call `std::env::var` for runtime settings.
+pub type Config = AppConfig;
+
+/// Variables that must be set (and non-empty) for the server to start.
+pub const REQUIRED_VARS: &[&str] = &[
+    "DATABASE_URL",
+    "JWT_SECRET",
+    "WEBHOOK_SECRET",
+    "STELLAR_SYSTEM_WALLET_ADDRESS",
+    "WALLET_ENCRYPTION_KEY",
+    "PAYSTACK_SECRET_KEY",
+    "OTP_HMAC_SECRET",
+];
+
+/// Additionally required when `OTP_PROVIDER=termii` (the default).
+pub const TERMII_REQUIRED_VARS: &[&str] = &["TERMII_API_KEY", "TERMII_SENDER_ID"];
+
+/// Every required variable that is unset or blank, in declaration order, so
+/// startup can report all of them at once instead of one per restart.
+fn missing_required_vars(otp_provider: OtpProviderKind) -> Vec<&'static str> {
+    let termii: &[&str] = if otp_provider == OtpProviderKind::Termii {
+        TERMII_REQUIRED_VARS
+    } else {
+        &[]
+    };
+    REQUIRED_VARS
+        .iter()
+        .chain(termii)
+        .copied()
+        .filter(|name| !std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+        .collect()
+}
+
 impl AppConfig {
+    /// Reads and validates the whole configuration. Fails fast with a single
+    /// error that names every missing required variable, followed by the
+    /// first invalid value if all required ones are present.
     pub fn from_env() -> Result<Self, String> {
         let cookie_secure = flag("COOKIE_SECURE", true)?;
         let cookie_same_site = match std::env::var("COOKIE_SAME_SITE")
@@ -190,6 +228,15 @@ impl AppConfig {
                 ))
             }
         };
+        let missing = missing_required_vars(otp_provider);
+        if !missing.is_empty() {
+            return Err(format!(
+                "missing required environment variable{}: {} (see .env.example and DEPLOY.md)",
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", ")
+            ));
+        }
+
         let cngn_issuer_address = match std::env::var("CNGNX_ISSUER_ADDRESS") {
             Ok(value) if !value.trim().is_empty() => {
                 let value = value.trim().to_string();
@@ -212,11 +259,17 @@ impl AppConfig {
             (None, None)
         };
 
-        let stellar_poll_concurrency = std::env::var("STELLAR_POLL_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(50);
+        // A typo used to fall back to the default silently; fail loudly instead.
+        let stellar_poll_concurrency = number("STELLAR_POLL_CONCURRENCY", 50)? as usize;
+        if stellar_poll_concurrency == 0 {
+            return Err("STELLAR_POLL_CONCURRENCY must be greater than 0".into());
+        }
+        let stellar_min_confirmations = number("STELLAR_MIN_CONFIRMATIONS", 1)?;
+        if stellar_min_confirmations == 0 {
+            return Err("STELLAR_MIN_CONFIRMATIONS must be at least 1".into());
+        }
+        let stellar_min_confirmations = i32::try_from(stellar_min_confirmations)
+            .map_err(|_| "STELLAR_MIN_CONFIRMATIONS is too large".to_string())?;
         let max_request_body_bytes = match std::env::var("MAX_REQUEST_BODY_BYTES") {
             Err(_) => DEFAULT_MAX_REQUEST_BODY_BYTES,
             Ok(value) => value.trim().parse::<usize>().map_err(|_| {
@@ -296,11 +349,7 @@ impl AppConfig {
                 500_000_000_000,
             )?,
             stellar_poll_concurrency,
-            stellar_min_confirmations: std::env::var("STELLAR_MIN_CONFIRMATIONS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|n: &i32| *n >= 1)
-                .unwrap_or(1),
+            stellar_min_confirmations,
             wallet_encryption_key: SecretString::new(env("WALLET_ENCRYPTION_KEY")?),
             paystack_secret_key: SecretString::new(env("PAYSTACK_SECRET_KEY")?),
             otp_hmac_secret: secret("OTP_HMAC_SECRET")?,
@@ -713,14 +762,73 @@ mod tests {
     }
 
     #[test]
-    fn stellar_poll_concurrency_defaults_to_50() {
-        // The env var is unset in the test process, so the default applies.
-        let concurrency = std::env::var("STELLAR_POLL_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(50);
-        assert_eq!(concurrency, 50);
+    fn stellar_poll_concurrency_defaults_to_50_and_rejects_garbage() {
+        let _env = set_valid_env();
+        std::env::remove_var("STELLAR_POLL_CONCURRENCY");
+        let defaulted = AppConfig::from_env();
+        std::env::set_var("STELLAR_POLL_CONCURRENCY", "fifty");
+        let typo = AppConfig::from_env();
+        std::env::set_var("STELLAR_POLL_CONCURRENCY", "0");
+        let zero = AppConfig::from_env();
+        std::env::remove_var("STELLAR_POLL_CONCURRENCY");
+
+        assert_eq!(defaulted.unwrap().stellar_poll_concurrency, 50);
+        assert!(typo.unwrap_err().contains("STELLAR_POLL_CONCURRENCY"));
+        assert!(zero.unwrap_err().contains("STELLAR_POLL_CONCURRENCY"));
+    }
+
+    #[test]
+    fn stellar_min_confirmations_rejects_zero_and_garbage() {
+        let _env = set_valid_env();
+        std::env::set_var("STELLAR_MIN_CONFIRMATIONS", "0");
+        let zero = AppConfig::from_env();
+        std::env::set_var("STELLAR_MIN_CONFIRMATIONS", "one");
+        let typo = AppConfig::from_env();
+        std::env::remove_var("STELLAR_MIN_CONFIRMATIONS");
+
+        assert!(zero.unwrap_err().contains("STELLAR_MIN_CONFIRMATIONS"));
+        assert!(typo.unwrap_err().contains("STELLAR_MIN_CONFIRMATIONS"));
+        assert_eq!(AppConfig::from_env().unwrap().stellar_min_confirmations, 1);
+    }
+
+    /// #1604: a missing required variable fails `Config::from_env()`, and the
+    /// error names every missing variable at once.
+    #[test]
+    fn from_env_fails_listing_every_missing_required_var() {
+        let _env = set_valid_env();
+        let jwt = std::env::var("JWT_SECRET").unwrap();
+        let paystack = std::env::var("PAYSTACK_SECRET_KEY").unwrap();
+        std::env::remove_var("JWT_SECRET");
+        std::env::set_var("PAYSTACK_SECRET_KEY", "   ");
+        let result = Config::from_env();
+        std::env::set_var("JWT_SECRET", jwt);
+        std::env::set_var("PAYSTACK_SECRET_KEY", paystack);
+
+        let err = result.unwrap_err();
+        assert!(err.contains("missing required environment variables"), "{err}");
+        assert!(err.contains("JWT_SECRET"), "{err}");
+        assert!(err.contains("PAYSTACK_SECRET_KEY"), "{err}");
+        assert!(!err.contains("DATABASE_URL"), "only missing vars are listed: {err}");
+    }
+
+    #[test]
+    fn termii_provider_requires_termii_credentials() {
+        let _env = set_valid_env();
+        std::env::set_var("OTP_PROVIDER", "termii");
+        std::env::remove_var("TERMII_API_KEY");
+        std::env::remove_var("TERMII_SENDER_ID");
+        let result = Config::from_env();
+        std::env::set_var("OTP_PROVIDER", "mock");
+
+        let err = result.unwrap_err();
+        assert!(err.contains("TERMII_API_KEY"), "{err}");
+        assert!(err.contains("TERMII_SENDER_ID"), "{err}");
+    }
+
+    #[test]
+    fn from_env_succeeds_with_all_required_vars() {
+        let _env = set_valid_env();
+        assert!(Config::from_env().is_ok());
     }
 
     #[test]

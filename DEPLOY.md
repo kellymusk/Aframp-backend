@@ -55,7 +55,7 @@ before that.
   `wrangler` and `@cloudflare/containers`).
 - Docker running locally — `wrangler deploy` builds the image from `Dockerfile`.
 - A production **PostgreSQL** database reachable from Cloudflare (e.g. Neon,
-  Supabase, RDS). Size `DB_MAX_CONNECTIONS` to its connection limit.
+  Supabase, RDS). Size `DATABASE_MAX_CONNECTIONS` to its connection limit.
 - `sqlx-cli` to run migrations:
   `cargo install sqlx-cli --no-default-features --features rustls,postgres`
 - A Stellar system wallet address (`STELLAR_SYSTEM_WALLET_ADDRESS`), a Paystack
@@ -204,6 +204,20 @@ keepalive is needed. Point an uptime monitor at `https://<host>/api/health`.
 Startup fails fast with a descriptive error if a required var is missing or a
 secret is shorter than 32 bytes. See `src/config.rs` and `.env.example`.
 
+All configuration is read once, by `Config::from_env()` in `src/config.rs`.
+Every required variable that is unset or blank is reported in one error, so a
+fresh deploy shows the full list on its first failed start:
+
+```
+missing required environment variables: JWT_SECRET, OTP_HMAC_SECRET (see .env.example and DEPLOY.md)
+```
+
+Optional numeric settings (`STELLAR_POLL_INTERVAL_SECS`,
+`STELLAR_POLL_CONCURRENCY`, `STELLAR_MIN_CONFIRMATIONS`, the `DATABASE_*` pool
+sizes, the deposit thresholds) are also checked. A typo such as `60s`, or a
+zero where a positive number is needed, stops startup. These values no longer
+fall back to their defaults without a warning.
+
 | Variable | Required | Production value / notes |
 |---|---|---|
 | `DATABASE_URL` | yes | Production Postgres URL. Secret. |
@@ -220,11 +234,12 @@ secret is shorter than 32 bytes. See `src/config.rs` and `.env.example`.
 | `APP_BIND_ADDR` | no (`127.0.0.1:3000`) | `0.0.0.0:3000` inside a container; loopback behind Caddy. |
 | `STELLAR_HORIZON_URL` | no (testnet) | `https://horizon.stellar.org` for mainnet. |
 | `STELLAR_POLL_INTERVAL_SECS` | no (`60`) | Deposit polling cadence. |
-| `STELLAR_MIN_CONFIRMATIONS` | no (`1`) | Ledgers to wait before pending → available. |
+| `STELLAR_POLL_CONCURRENCY` | no (`50`) | Max concurrent Horizon requests per poll cycle; must be > 0. See README tuning notes. |
+| `STELLAR_MIN_CONFIRMATIONS` | no (`1`) | Ledgers to wait before pending → available; must be ≥ 1. |
 | `CORS_ALLOWED_ORIGINS` | no | Exact HTTPS frontend origin(s), comma-separated. |
 | `COOKIE_SECURE` | no (`true`) | Keep `true` in production. |
 | `COOKIE_SAME_SITE` | no (`lax`) | `none` only for a cross-origin frontend. |
-| `DB_MAX_CONNECTIONS` / `DB_MIN_CONNECTIONS` / `DB_ACQUIRE_TIMEOUT_SECS` | no | Size to your Postgres tier's connection limit. |
+| `DATABASE_MAX_CONNECTIONS` / `DATABASE_MIN_CONNECTIONS` / `DATABASE_ACQUIRE_TIMEOUT_SECS` | no (`10` / `2` / `30`) | Size to your Postgres tier's connection limit. |
 | `LOG_FORMAT` | no (`text`) | `json` for log aggregators. |
 | `APP_ENV` | no (`development`) | Set to `production` to enable HSTS (`Strict-Transport-Security: max-age=31536000; includeSubDomains`) on all responses. Suppressed otherwise. |
 
