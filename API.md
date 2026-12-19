@@ -475,7 +475,8 @@ The response also carries the merchant's wallet and balance summary, so a mercha
       "asset": "XLM",
       "available": 100000000000,
       "pending": 0,
-      "updated_at": "2026-08-13T14:15:34.520195Z"
+      "updated_at": "2026-08-13T14:15:34.520195Z",
+      "last_deposit_at": "2026-08-13T14:15:34.520195Z"
     }
   ]
 }
@@ -802,6 +803,7 @@ Each item in `balances`:
 | `available` | integer | Withdrawable amount, in stroops. |
 | `pending` | integer | Detected but not yet confirmed, in stroops. In practice almost always `0` — deposits currently move to confirmed immediately (no confirmation-depth threshold yet). |
 | `updated_at` | string (RFC 3339) \| null | `null` for a synthesized zero entry (no row exists yet). |
+| `last_deposit_at` | string (RFC 3339) \| null | When the most recent confirmed deposit for this asset was credited. `null` until the first deposit arrives. Unlike `updated_at`, withdrawals and refunds don't move it — use it for "last deposit received" instead of calling `GET /transactions`. |
 
 A brand-new merchant therefore sees a zero entry per supported asset rather than an empty list:
 
@@ -809,8 +811,8 @@ A brand-new merchant therefore sees a zero entry per supported asset rather than
 {
   "supported_assets": ["XLM", "cNGN"],
   "balances": [
-    { "merchant_id": "6a91d75c-…", "asset": "XLM",  "available": 0, "pending": 0, "updated_at": null },
-    { "merchant_id": "6a91d75c-…", "asset": "cNGN", "available": 0, "pending": 0, "updated_at": null }
+    { "merchant_id": "6a91d75c-…", "asset": "XLM",  "available": 0, "pending": 0, "updated_at": null, "last_deposit_at": null },
+    { "merchant_id": "6a91d75c-…", "asset": "cNGN", "available": 0, "pending": 0, "updated_at": null, "last_deposit_at": null }
   ]
 }
 ```
