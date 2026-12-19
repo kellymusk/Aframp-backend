@@ -120,11 +120,111 @@ async fn register_and_list_webhooks() {
 
     let (status, list) = send(app.clone(), "GET", "/webhooks", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "list failed: {list}");
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["url"], "https://merchant.example.com/aframp");
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["url"], "https://merchant.example.com/aframp");
+    assert_eq!(list["has_more"], false);
+    assert!(list["next_cursor"].is_null());
 
     let (status, _) = send(app.clone(), "GET", "/webhooks", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// #1594: `GET /webhooks` pages with a `(created_at, id)` keyset cursor. A
+/// page boundary must stay stable when new webhooks are registered between
+/// page requests: no row is skipped or repeated, and rows inserted after the
+/// first page was fetched appear only after the existing ones.
+#[tokio::test]
+async fn list_pagination_is_stable_under_concurrent_inserts() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "webhook_list_cursor").await;
+    let merchant_id: uuid::Uuid = merchant_id.parse().unwrap();
+
+    sqlx::query("DELETE FROM merchant_webhooks WHERE merchant_id = $1")
+        .bind(merchant_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..5 {
+        let hook = merchant_webhooks::register(
+            &state.db,
+            merchant_id,
+            &format!("https://merchant.example.com/hook/{i}"),
+            true,
+        )
+        .await
+        .unwrap();
+        expected.push(hook.id.to_string());
+    }
+
+    let (status, page1) = send(app.clone(), "GET", "/webhooks?limit=2", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "page 1 failed: {page1}");
+    assert_eq!(page1["has_more"], true);
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor").to_owned();
+
+    // Concurrent inserts between page requests.
+    let inserts = (5..8).map(|i| {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            merchant_webhooks::register(
+                &db,
+                merchant_id,
+                &format!("https://merchant.example.com/hook/{i}"),
+                true,
+            )
+            .await
+            .unwrap()
+        })
+    });
+    for handle in inserts {
+        handle.await.unwrap();
+    }
+
+    let mut seen: Vec<String> = page1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = Some(cursor);
+    while let Some(c) = next {
+        let (status, page) = send(
+            app.clone(),
+            "GET",
+            &format!("/webhooks?limit=2&cursor={c}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "page failed: {page}");
+        seen.extend(
+            page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["id"].as_str().unwrap().to_owned()),
+        );
+        next = page["next_cursor"].as_str().map(str::to_owned);
+    }
+
+    assert_eq!(seen.len(), 8, "every webhook is listed exactly once: {seen:?}");
+    let mut deduped = seen.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(deduped.len(), seen.len(), "no webhook repeated across pages");
+    assert_eq!(&seen[..5], &expected[..], "pre-existing rows keep their order");
+
+    let (status, _) = send(
+        app.clone(),
+        "GET",
+        "/webhooks?cursor=not-a-cursor",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "malformed cursor is rejected");
 }
 
 #[tokio::test]

@@ -219,31 +219,41 @@ pub async fn register(
     })
 }
 
-/// Lists a merchant's webhooks with cursor-based pagination.
+/// Lists a merchant's webhooks with keyset (cursor) pagination.
 ///
 /// Results are ordered by `(created_at, id)` ascending. `cursor` is the
-/// opaque `id` of the last item from the previous page; when supplied, only
-/// rows strictly after that item are returned. `limit` is clamped to
-/// `1..=MAX_LIST_LIMIT`, defaulting to `DEFAULT_LIST_LIMIT`.
+/// `(created_at, id)` of the last item from the previous page, decoded by the
+/// caller from the opaque `next_cursor` token; when supplied, only rows
+/// strictly after that item are returned. The cursor values are bound
+/// directly, as the withdrawals and payments cursors do, so no per-page
+/// subquery is needed to look the cursor row up again; the comparison is
+/// served by `idx_merchant_webhooks_merchant_cursor`.
+///
+/// Because the cursor carries its own `(created_at, id)` rather than
+/// referencing a row, pagination stays stable even if rows are inserted (or
+/// the cursor row deleted) between pages.
+///
+/// `limit` is clamped to `1..=MAX_LIST_LIMIT`, defaulting to
+/// `DEFAULT_LIST_LIMIT`. Up to `limit + 1` rows are returned so the caller can
+/// tell whether another page exists.
 pub async fn list(
     db: &PgPool,
     merchant_id: Uuid,
-    cursor: Option<Uuid>,
+    cursor: Option<(DateTime<Utc>, Uuid)>,
     limit: Option<i64>,
 ) -> Result<Vec<MerchantWebhook>, sqlx::Error> {
     let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
     sqlx::query_as::<_, MerchantWebhook>(
         "SELECT id, merchant_id, url, created_at FROM merchant_webhooks
           WHERE merchant_id = $1
-            AND ($2::uuid IS NULL OR (created_at, id) > (
-                SELECT created_at, id FROM merchant_webhooks WHERE id = $2
-            ))
+            AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3))
           ORDER BY created_at, id
-          LIMIT $3",
+          LIMIT $4",
     )
     .bind(merchant_id)
-    .bind(cursor)
-    .bind(limit)
+    .bind(cursor.map(|(created_at, _)| created_at))
+    .bind(cursor.map(|(_, id)| id))
+    .bind(limit + 1)
     .fetch_all(db)
     .await
 }

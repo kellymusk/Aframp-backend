@@ -4,13 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::extractor::AuthUser;
 use crate::error::{bad_request, bad_request_field, conflict, internal, ApiResult, ErrorCode};
-use crate::services::merchant_webhooks::{self, MerchantWebhook, RegisterWebhookError};
+use crate::pagination::Cursor;
+use crate::services::merchant_webhooks::{
+    self, MerchantWebhook, RegisterWebhookError, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
+};
 use crate::AppState;
-
-/// Default page size for `GET /webhooks` when no `limit` is supplied.
-const DEFAULT_WEBHOOK_PAGE_LIMIT: usize = 50;
-/// Upper bound on `limit` to keep responses bounded.
-const MAX_WEBHOOK_PAGE_LIMIT: usize = 100;
 
 #[derive(Deserialize)]
 pub struct RegisterWebhookRequest {
@@ -22,7 +20,7 @@ pub struct ListWebhooksQuery {
     /// Opaque cursor returned as `next_cursor` by a previous page.
     pub cursor: Option<String>,
     /// Maximum number of webhooks to return (defaults to 50, capped at 100).
-    pub limit: Option<usize>,
+    pub limit: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -80,24 +78,34 @@ pub async fn list(
 
     let limit = query
         .limit
-        .unwrap_or(DEFAULT_WEBHOOK_PAGE_LIMIT)
-        .clamp(1, MAX_WEBHOOK_PAGE_LIMIT);
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
 
-    let mut webhooks = merchant_webhooks::list(&state.db, merchant_id)
+    // Decode the opaque cursor up front so the query can compare
+    // `(created_at, id)` directly instead of looking the cursor row up again.
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => {
+            let c = Cursor::decode(raw)
+                .ok_or_else(|| bad_request(ErrorCode::InvalidParameters, "invalid cursor"))?;
+            Some((c.created_at, c.id))
+        }
+        None => None,
+    };
+
+    let mut webhooks = merchant_webhooks::list(&state.db, merchant_id, cursor, Some(limit))
         .await
         .map_err(internal)?;
 
-    // Apply cursor: skip everything up to and including the cursor id.
-    if let Some(cursor) = query.cursor.as_deref() {
-        if let Some(pos) = webhooks.iter().position(|w| w.id == cursor) {
-            webhooks.drain(..=pos);
-        }
-    }
-
-    let has_more = webhooks.len() > limit;
-    webhooks.truncate(limit);
+    let has_more = webhooks.len() as i64 > limit;
+    webhooks.truncate(limit as usize);
     let next_cursor = if has_more {
-        webhooks.last().map(|w| w.id.clone())
+        webhooks.last().map(|w| {
+            Cursor {
+                created_at: w.created_at,
+                id: w.id,
+            }
+            .encode()
+        })
     } else {
         None
     };

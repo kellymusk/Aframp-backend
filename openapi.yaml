@@ -1606,14 +1606,34 @@ paths:
     get:
       tags: [Webhooks]
       summary: List this merchant's webhook URLs
+      description: >
+        Keyset-paginated, oldest first by `(created_at, id)`. Pass the
+        previous page's `next_cursor` as `cursor` to fetch the next page.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          description: Opaque `next_cursor` token from a previous page.
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
       responses:
         '200':
-          description: Registered webhooks
+          description: A page of registered webhooks
           content:
             application/json:
               schema:
-                type: array
-                items: { $ref: '#/components/schemas/MerchantWebhook' }
+                type: object
+                required: [data, has_more]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MerchantWebhook' }
+                  next_cursor: { type: string, nullable: true }
+                  has_more: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /webhooks/paystack:
@@ -2193,7 +2213,7 @@ components:
 
     Balance:
       type: object
-      required: [merchant_id, asset, available, pending, updated_at]
+      required: [merchant_id, asset, available, pending, updated_at, last_deposit_at]
       properties:
         merchant_id: { type: string, format: uuid }
         asset: { type: string, example: XLM }
@@ -2215,10 +2235,10 @@ components:
           format: date-time
           nullable: true
           description: >
-            Timestamp of the most recent confirmed deposit for this asset
-            (MAX(created_at) of confirmed payments), or null if none has been
-            confirmed yet. Unlike updated_at, this is not touched by
-            withdrawals or other balance changes. Proposed in docs/proposals/.
+            When the most recent confirmed deposit for this asset was
+            credited, or null if none has been yet. Unlike updated_at, this is
+            not touched by withdrawals or other balance changes. See
+            docs/proposals/1497-balance-last-deposit-at.md.
           example: '2026-10-01T12:34:56Z'
 
     Payment:
