@@ -9,7 +9,7 @@
 //! cargo test --test wallet_crypto_tests
 //! ```
 
-use aframp::blockchain::wallet_crypto::{decrypt, encrypt, parse_key};
+use aframp::blockchain::wallet_crypto::{decrypt, encrypt, parse_key, reencrypt};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -194,4 +194,45 @@ fn decrypt_of_non_hex_returns_err() {
         decrypt(&key, "not-hex-at-all!!").is_err(),
         "decrypt of non-hex input must return Err"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-vector regression and key rotation (`reencrypt`)
+// ---------------------------------------------------------------------------
+
+/// `"SSECRETSEED"` encrypted under `VALID_HEX_KEY` with the fixed nonce
+/// `0102030405060708090a0b0c`, laid out as nonce || ciphertext || GCM tag.
+/// Wallets stored before a key rotation look like this, so if the format ever
+/// changes this test fails instead of existing wallets becoming unreadable.
+const KNOWN_CIPHERTEXT: &str =
+    "0102030405060708090a0b0c56b91f96bed1a4d509e72798d856f93cabb7f8420f1b9d834bddcb";
+
+#[test]
+fn decrypt_known_good_ciphertext() {
+    assert_eq!(decrypt(&test_key(), KNOWN_CIPHERTEXT).unwrap(), "SSECRETSEED");
+}
+
+#[test]
+fn reencrypt_known_good_ciphertext_to_new_key() {
+    let old_key = test_key();
+    let new_key = [7u8; 32];
+
+    let rotated = reencrypt(&old_key, &new_key, KNOWN_CIPHERTEXT).unwrap();
+
+    assert_eq!(decrypt(&new_key, &rotated).unwrap(), "SSECRETSEED");
+    assert!(decrypt(&old_key, &rotated).is_err());
+}
+
+#[test]
+fn decrypt_known_good_ciphertext_with_wrong_key_fails() {
+    assert!(decrypt(&[7u8; 32], KNOWN_CIPHERTEXT).is_err());
+}
+
+#[test]
+fn nonce_is_unique_across_two_encryptions() {
+    let key = test_key();
+    let ct1 = encrypt(&key, "SSECRETSEED").unwrap();
+    let ct2 = encrypt(&key, "SSECRETSEED").unwrap();
+    // The first 12 bytes (24 hex chars) are the nonce.
+    assert_ne!(&ct1[..24], &ct2[..24]);
 }
