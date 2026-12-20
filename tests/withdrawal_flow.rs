@@ -223,6 +223,68 @@ async fn withdrawal_validates_bank_details() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// #1571 — real CBN bank codes that start with `0` (e.g. `070` Fidelity Bank,
+/// `076` Polaris Bank) must pass bank-code validation, while the Paystack
+/// placeholder codes `000`/`001` must still be rejected.
+#[tokio::test]
+async fn withdrawal_accepts_cbn_bank_codes_starting_with_zero() {
+    let mut state = state().await;
+    state.payment_provider = Arc::new(MockProvider);
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "cbn_zero_bank_codes").await;
+
+    sqlx::query(
+        "INSERT INTO balances (merchant_id, asset, available, pending)
+         VALUES ($1::uuid, 'cNGN', 10_000_000, 0)",
+    )
+    .bind(&merchant_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    for bank_code in ["070", "076"] {
+        let (status, json) = send(
+            app.clone(),
+            "POST",
+            "/withdraw",
+            Some(&token),
+            Some(json!({
+                "amount_stroops": 1_000_000,
+                "asset": "cNGN",
+                "bank_code": bank_code,
+                "account_number": "0123456789"
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "bank code {bank_code} must be accepted: {json}"
+        );
+    }
+
+    for bank_code in ["000", "001"] {
+        let (status, json) = send(
+            app.clone(),
+            "POST",
+            "/withdraw",
+            Some(&token),
+            Some(json!({
+                "amount_stroops": 1_000_000,
+                "asset": "cNGN",
+                "bank_code": bank_code,
+                "account_number": "0123456789"
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "bank code {bank_code} must be rejected: {json}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn withdrawal_success_decrements_balance() {
     let state = state().await;

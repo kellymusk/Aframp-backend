@@ -1,12 +1,15 @@
 //! #1227 — a logged-out JWT is rejected by `authenticate()` afterwards,
 //! instead of staying valid for the rest of its 24h lifetime.
 //!
+//! #1577 — `GET /sessions` lists active sessions (marking the current one) and
+//! `DELETE /sessions/{id}` revokes a specific session.
 //! #1559 — deleting an account revokes every token issued to that user, so
 //! previously issued JWTs are rejected by protected routes afterwards.
 
 mod common;
 
 use axum::http::StatusCode;
+use serde_json::Value;
 
 use common::{ensure_merchant, send, state};
 
@@ -38,6 +41,193 @@ async fn logged_out_token_is_rejected_on_the_next_request() {
     assert_eq!(status, StatusCode::OK, "other sessions unaffected: {body}");
 }
 
+/// Extracts the session list from the `GET /sessions` response body, accepting
+/// either a bare array or an object wrapping the array under `sessions`.
+fn session_list(body: &str) -> Vec<Value> {
+    let parsed: Value = serde_json::from_str(body).expect("sessions response must be JSON");
+    match parsed {
+        Value::Array(items) => items,
+        Value::Object(mut map) => map
+            .remove("sessions")
+            .and_then(|v| v.as_array().cloned())
+            .expect("sessions response must contain a `sessions` array"),
+        other => panic!("unexpected sessions response shape: {other}"),
+    }
+}
+
+/// Extracts the session identifier from a session entry.
+fn session_id(entry: &Value) -> String {
+    entry
+        .get("id")
+        .or_else(|| entry.get("jti"))
+        .and_then(|v| v.as_str())
+        .expect("session entry must carry an `id` or `jti`")
+        .to_string()
+}
+
+/// Extracts the `current` flag from a session entry.
+fn is_current(entry: &Value) -> bool {
+    entry
+        .get("current")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn sessions_list_marks_the_current_session() {
+    let state = state().await;
+    let app = aframp::router(state);
+
+    // Two independent logins for the same merchant => two active sessions.
+    let (token_a, _) = ensure_merchant(&app, "sessions_list").await;
+    let (token_b, _) = ensure_merchant(&app, "sessions_list").await;
+
+    let (status, body) = send(app.clone(), "GET", "/sessions", Some(&token_a), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /sessions failed: {body}");
+
+    let sessions = session_list(&body);
+    assert!(
+        sessions.len() >= 2,
+        "expected at least two active sessions, got: {body}"
+    );
+
+    let current: Vec<&Value> = sessions.iter().filter(|s| is_current(s)).collect();
+    assert_eq!(
+        current.len(),
+        1,
+        "exactly one session must be marked as current: {body}"
+    );
+
+    // The session marked current must be the one whose token we presented.
+    let current_id = session_id(current[0]);
+    let (status, body) = send(app.clone(), "GET", "/sessions", Some(&token_b), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /sessions failed: {body}");
+    let sessions_b = session_list(&body);
+    let current_b: Vec<&Value> = sessions_b.iter().filter(|s| is_current(s)).collect();
+    assert_eq!(
+        current_b.len(),
+        1,
+        "exactly one session must be marked as current: {body}"
+    );
+    assert_ne!(
+        current_id,
+        session_id(current_b[0]),
+        "the current session must follow the presented token"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_session_revokes_only_that_session() {
+    let state = state().await;
+    let app = aframp::router(state);
+
+    let (token_a, _) = ensure_merchant(&app, "sessions_delete").await;
+    let (token_b, _) = ensure_merchant(&app, "sessions_delete").await;
+
+    // Identify the session belonging to token_b via the current marker.
+    let (status, body) = send(app.clone(), "GET", "/sessions", Some(&token_b), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /sessions failed: {body}");
+    let sessions = session_list(&body);
+    let target = sessions
+        .iter()
+        .find(|s| is_current(s))
+        .expect("token_b's session must be listed");
+    let target_id = session_id(target);
+
+    // Revoke token_b's session from token_a's session.
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/sessions/{target_id}"),
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "DELETE /sessions/{target_id} failed: {body}"
+    );
+
+    // The revoked session's token is now rejected.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token_b), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "revoked session token must be rejected: {body}"
+    );
+
+    // The session that performed the revocation is untouched.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token_a), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "other sessions must remain valid: {body}"
+    );
+
+    // The revoked session no longer appears in the active list.
+    let (status, body) = send(app.clone(), "GET", "/sessions", Some(&token_a), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /sessions failed: {body}");
+    let remaining = session_list(&body);
+    assert!(
+        remaining.iter().all(|s| session_id(s) != target_id),
+        "revoked session must not be listed as active: {body}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_unknown_or_foreign_session_returns_not_found() {
+    let state = state().await;
+    let app = aframp::router(state);
+
+    let (token_a, _) = ensure_merchant(&app, "sessions_404_a").await;
+    let (token_b, _) = ensure_merchant(&app, "sessions_404_b").await;
+
+    // A session id that does not exist at all.
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        "/sessions/does-not-exist",
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown session must return 404: {body}"
+    );
+
+    // A session that exists, but belongs to a different merchant.
+    let (status, body) = send(app.clone(), "GET", "/sessions", Some(&token_b), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /sessions failed: {body}");
+    let sessions = session_list(&body);
+    let foreign = sessions
+        .iter()
+        .find(|s| is_current(s))
+        .expect("token_b's session must be listed");
+    let foreign_id = session_id(foreign);
+
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/sessions/{foreign_id}"),
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another merchant's session must return 404: {body}"
+    );
+
+    // The foreign session must still be usable.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token_b), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "foreign session must not be revoked: {body}"
 #[tokio::test]
 async fn tokens_are_rejected_after_account_deletion() {
     let state = state().await;
