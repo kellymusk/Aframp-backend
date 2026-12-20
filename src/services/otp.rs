@@ -114,12 +114,6 @@ pub async fn start_signup_challenge(
     // Compare on the normalised local part so `+`-extension aliases of an
     // already-registered inbox are rejected (issue #1423).
     let normalised_email = normalise_email_for_uniqueness(email);
-    let email_taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE lower(split_part(email, '+', 1)) = $1)",
-    )
-    .bind(&normalised_email)
-    .fetch_one(db)
-    .await?;
     // Best-effort pre-checks only. These `SELECT EXISTS` queries give an
     // early, friendly rejection for the common case, but they are NOT the
     // authoritative uniqueness guard: between this check and the eventual
@@ -128,11 +122,12 @@ pub async fn start_signup_challenge(
     // unique constraint on `users.email` / `users.phone_number`, enforced at
     // INSERT time in `create_verified`, whose violation is mapped back to
     // `EmailTaken` / `PhoneTaken` (and surfaced as 409 Conflict).
-    let email_taken: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)")
-            .bind(email)
-            .fetch_one(db)
-            .await?;
+    let email_taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE lower(split_part(email, '+', 1)) = $1)",
+    )
+    .bind(&normalised_email)
+    .fetch_one(db)
+    .await?;
     if email_taken {
         return Err(OtpError::EmailTaken);
     }
@@ -372,44 +367,9 @@ pub async fn verify(
         return Ok(VerifiedOutcome::PhoneChanged(user));
     }
 
-    // Signup: the pending fields are guaranteed present by the migration's
-    // CHECK constraint for `purpose = 'signup'`.
+    // Unknown purpose: the signup branch is handled above, so anything else
+    // is not a valid challenge.
     Err(OtpError::ChallengeNotFound)
-    // Signup: create the user + merchant now that the phone is proven.
-    let email = challenge
-        .pending_email
-        .as_deref()
-        .expect("signup challenge always carries pending_email");
-    let password_hash = challenge
-        .pending_password_hash
-        .as_deref()
-        .expect("signup challenge always carries pending_password_hash");
-    let name = challenge
-        .pending_name
-        .as_deref()
-        .expect("signup challenge always carries pending_name");
-
-    // `create_verified` is the authoritative uniqueness guard: the INSERT is
-    // protected by the DB unique constraints on `users.email` and
-    // `users.phone_number`. A concurrent signup that lost the race surfaces
-    // here as `EmailTaken` / `PhoneTaken` (mapped to 409 Conflict), even
-    // though `start_signup_challenge`'s best-effort pre-check passed.
-    let (user, merchant) = users::create_verified(
-    let (user, merchant) = users::create_user_with_merchant(
-        db,
-        email,
-        password_hash,
-        name,
-        &challenge.phone_number,
-    )
-    .await
-    .map_err(|err| match users::unique_violation_field(&err) {
-        Some("users_email_key") => OtpError::EmailTaken,
-        Some("users_phone_number_key") => OtpError::PhoneTaken,
-        _ => OtpError::Database(err),
-    })?;
-
-    Ok(VerifiedOutcome::Signup(user, merchant))
 }
 
 /// Deletes challenges that are both terminal (consumed or expired) and older
@@ -664,6 +624,113 @@ mod tests {
             Some("users_email_key"),
             "loser must fail on the email unique constraint"
         );
+    }
+
+    /// Regression test for #1560: a `+`-extension alias of an already
+    /// registered inbox must be rejected by `start_signup_challenge`.
+    #[tokio::test]
+    async fn signup_rejects_plus_alias_of_existing_email() {
+        let Some(db) = test_pool().await else {
+            return;
+        };
+
+        let base_email = format!("alice-{}@example.com", Uuid::new_v4());
+        let alias_email = base_email.replacen('@', "+bypass@", 1);
+        let phone_a = format!("+1555{:07}", rand::thread_rng().next_u32() % 10_000_000);
+        let phone_b = format!("+1555{:07}", rand::thread_rng().next_u32() % 10_000_000);
+
+        users::create_verified(&db, &base_email, "hash-a", "Alice", &phone_a)
+            .await
+            .expect("seed base user");
+
+        struct NoopOtp;
+        #[async_trait::async_trait]
+        impl OtpProvider for NoopOtp {
+            async fn send(&self, _phone: &str, _code: &str) -> Result<(), crate::otp::OtpError> {
+                Ok(())
+            }
+        }
+
+        let result = start_signup_challenge(
+            &db,
+            &NoopOtp,
+            "test-secret",
+            &alias_email,
+            "hash-b",
+            "Alice Alias",
+            &phone_b,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(OtpError::EmailTaken)),
+            "plus-extension alias must be rejected as EmailTaken"
+        );
+
+        let _ = sqlx::query("DELETE FROM users WHERE email = $1")
+            .bind(&base_email)
+            .execute(&db)
+            .await;
+    }
+
+    /// Regression test for #1561: the full signup OTP verification flow
+    /// creates the user and merchant and consumes the challenge.
+    #[tokio::test]
+    async fn signup_verify_creates_user_and_merchant() {
+        let Some(db) = test_pool().await else {
+            return;
+        };
+
+        let hmac_secret = "test-secret";
+        let challenge_id = Uuid::new_v4();
+        let code = "123456";
+        let phone = format!("+1555{:07}", rand::thread_rng().next_u32() % 10_000_000);
+        let email = format!("otp-1561-{}@example.com", challenge_id);
+
+        sqlx::query(
+            "INSERT INTO otp_challenges
+                (id, purpose, user_id, pending_email, pending_password_hash, pending_name,
+                 phone_number, code_hash, attempts, max_attempts, expires_at, consumed_at,
+                 last_sent_at, created_at)
+             VALUES ($1, 'signup', NULL, $2, 'hash', 'Name', $3, $4, 0, 5,
+                     now() + interval '10 minutes', NULL, now(), now())",
+        )
+        .bind(challenge_id)
+        .bind(&email)
+        .bind(&phone)
+        .bind(hash_code(hmac_secret, challenge_id, code))
+        .execute(&db)
+        .await
+        .expect("seed challenge");
+
+        let outcome = verify(&db, hmac_secret, challenge_id, code)
+            .await
+            .expect("signup verify should succeed");
+        match outcome {
+            VerifiedOutcome::Signup(user, merchant) => {
+                assert_eq!(user.email, email);
+                assert_eq!(merchant.user_id, user.id);
+            }
+            _ => panic!("expected Signup outcome"),
+        }
+
+        let still_there: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM otp_challenges WHERE id = $1)")
+                .bind(challenge_id)
+                .fetch_one(&db)
+                .await
+                .expect("check challenge");
+        assert!(!still_there, "challenge must be consumed after verify");
+
+        let _ = sqlx::query("DELETE FROM merchants WHERE user_id IN (SELECT id FROM users WHERE email = $1)")
+            .bind(&email)
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE email = $1")
+            .bind(&email)
+            .execute(&db)
+            .await;
+    }
+
     /// Regression test for #1411: if `create_verified` fails mid-signup, the
     /// challenge DELETE must roll back so the user can retry with the same
     /// code instead of being stranded with a used OTP and no account.
