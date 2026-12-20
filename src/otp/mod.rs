@@ -65,7 +65,10 @@ pub async fn send_code(otp: &dyn OtpProvider, phone: &str, code: &str) -> Result
                 attempt += 1;
                 tokio::time::sleep(SEND_RETRY_DELAY).await;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                crate::metrics::inc_otp_send_failures();
+                return Err(err);
+            }
         }
     }
 }

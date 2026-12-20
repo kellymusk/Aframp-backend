@@ -107,6 +107,75 @@ async fn transactions_filters_narrow_the_result_set() {
 }
 
 #[tokio::test]
+async fn transactions_asset_filter_returns_only_matching_asset() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "tx_filters_asset").await;
+    let (status, wallet) = send(
+        app.clone(),
+        "POST",
+        "/wallet/create",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet create failed: {wallet}");
+
+    for (asset, status) in [
+        ("XLM", "confirmed"),
+        ("XLM", "detected"),
+        ("cNGN", "confirmed"),
+        ("USDC", "confirmed"),
+    ] {
+        sqlx::query(
+            "INSERT INTO payments
+               (merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status)
+             VALUES ($1::uuid, $2::uuid, $3, $4, 1000, $5, 'stellar', $6)",
+        )
+        .bind(&merchant_id)
+        .bind(wallet["id"].as_str().unwrap())
+        .bind(wallet["address"].as_str().unwrap())
+        .bind(format!("tx_asset_{}", uuid::Uuid::new_v4().simple()))
+        .bind(asset)
+        .bind(status)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+
+    for (path, expected_asset, expected_len) in [
+        ("/transactions?asset=XLM", "XLM", 2),
+        ("/transactions?asset=cNGN", "cNGN", 1),
+        ("/transactions?asset=USDC", "USDC", 1),
+        ("/transactions?asset=XLM&status=detected", "XLM", 1),
+        ("/transactions?asset=cNGN&status=detected", "cNGN", 0),
+    ] {
+        let (status, body) = send(app.clone(), "GET", path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{path} failed: {body}");
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), expected_len, "{path}: {body}");
+        for row in data {
+            assert_eq!(
+                row["asset"].as_str().unwrap(),
+                expected_asset,
+                "{path} returned unexpected asset: {body}"
+            );
+        }
+    }
+
+    let (status, body) = send(
+        app.clone(),
+        "GET",
+        "/transactions?asset=",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "INVALID_PARAMETERS", "{body}");
+}
+
+#[tokio::test]
 async fn transactions_date_range_filter_returns_only_matching_period() {
     let state = state().await;
     let app = aframp::router(state.clone());

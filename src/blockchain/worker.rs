@@ -35,13 +35,13 @@ pub async fn run(
             &listener,
             min_confirmations,
             Some(state.webhook_secret.as_str()),
+            state.deposit_anomaly_thresholds,
         )
         .instrument(span.clone())
         .await;
-        span.record(
-            "poll_cycle_duration_ms",
-            started.elapsed().as_millis() as u64,
-        );
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        span.record("poll_cycle_duration_ms", elapsed_ms);
+        crate::metrics::observe_deposit_poll(elapsed_ms);
         if let Err(err) = result {
             tracing::warn!(error = %err, "deposit poll failed");
         }
@@ -54,8 +54,8 @@ pub async fn run(
 }
 
 /// Polls the blockchain listener once and processes any detected deposits,
-/// crediting them after a single confirmation (see
-/// [`poll_once_with_confirmations`]).
+/// crediting them after a single confirmation and flagging anomalies with the
+/// default [`DepositAnomalyThresholds`] (see [`poll_once_with_confirmations`]).
 ///
 /// Generic over [`BlockchainListener`] so tests can inject a mock listener
 /// (e.g. to simulate a fake deposit) without hitting a real chain.
@@ -63,18 +63,22 @@ pub async fn poll_once<L: BlockchainListener + ?Sized>(
     db: &PgPool,
     listener: &L,
 ) -> Result<(), String> {
-    poll_once_with_confirmations(db, listener, 1, None).await
+    poll_once_with_confirmations(db, listener, 1, None, DepositAnomalyThresholds::default())
+        .await
 }
 
 /// One poll pass: record newly detected deposits (credited to `pending`),
 /// then promote deposits that have waited `min_confirmations` passes to
-/// `available` (`STELLAR_MIN_CONFIRMATIONS`).
+/// `available` (`STELLAR_MIN_CONFIRMATIONS`). Newly recorded deposits are
+/// checked against `anomaly_thresholds` (normally
+/// [`AppState::deposit_anomaly_thresholds`]).
 #[tracing::instrument(skip_all, err)]
 pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
     db: &PgPool,
     listener: &L,
     min_confirmations: i32,
     webhook_secret: Option<&str>,
+    anomaly_thresholds: DepositAnomalyThresholds,
 ) -> Result<(), String> {
     // Deposits already waiting gain a confirmation for this pass; new ones
     // recorded below start at one.
@@ -95,9 +99,14 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
 
     let results = listener.fetch_deposits_since(&address_cursors).await?;
     for result in results {
+        // Track deposit-processing outcomes separately from cursor-advance
+        // failures. A deposit that genuinely fails to process must keep the
+        // cursor from advancing so it is retried on the next poll; a transient
+        // wallet-lookup failure during the cursor update must not, since the
+        // deposits themselves were already handled (and dedupe on tx hash).
         let mut all_processed = true;
         for deposit in result.deposits {
-            if let Err(err) = process_deposit(db, deposit).await {
+            if let Err(err) = process_deposit(db, deposit, anomaly_thresholds).await {
                 all_processed = false;
                 tracing::warn!(error = %err, "failed to process deposit");
             }
@@ -109,6 +118,9 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
         let Some(next_cursor) = result.next_cursor else {
             continue;
         };
+        if !all_processed {
+            continue;
+        }
         let wallet = match wallets::wallet_by_address(db, &result.address).await {
             Ok(Some(w)) => w,
             Ok(None) => continue,
@@ -117,7 +129,7 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
                 continue;
             }
         };
-        if !all_processed || wallet.last_polled_cursor.as_deref() == Some(next_cursor.as_str()) {
+        if wallet.last_polled_cursor.as_deref() == Some(next_cursor.as_str()) {
             continue;
         }
         if let Err(err) = wallets::update_last_polled_cursor(db, wallet.id, &next_cursor).await {
@@ -182,6 +194,13 @@ fn webhook_http_client() -> &'static reqwest::Client {
 }
 
 /// Sizes above which a deposit is flagged for review (it is still credited).
+/// Raw stroops, compared per asset. Configured at startup from
+/// `MAX_SINGLE_DEPOSIT_STROOPS` / `MAX_HOURLY_DEPOSIT_STROOPS` and carried on
+/// [`AppState::deposit_anomaly_thresholds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Sizes above which a deposit is flagged for review. Flagged deposits are
+/// held in the wallet's `pending` balance rather than credited directly to
+/// `available`, so operators can review them before funds are spendable.
 /// Raw stroops, compared per asset.
 #[derive(Debug, Clone, Copy)]
 pub struct DepositAnomalyThresholds {
@@ -198,26 +217,19 @@ impl Default for DepositAnomalyThresholds {
     }
 }
 
-static ANOMALY_THRESHOLDS: std::sync::OnceLock<DepositAnomalyThresholds> =
-    std::sync::OnceLock::new();
-
-/// Sets the thresholds from config at startup; later calls are ignored.
-pub fn set_anomaly_thresholds(thresholds: DepositAnomalyThresholds) {
-    let _ = ANOMALY_THRESHOLDS.set(thresholds);
-}
-
-fn anomaly_thresholds() -> DepositAnomalyThresholds {
-    ANOMALY_THRESHOLDS.get().copied().unwrap_or_default()
-}
-
 /// Flags (and logs at warn) a freshly recorded deposit that is unusually
 /// large on its own or pushes the merchant's last-hour total over the limit.
+///
+/// Returns `true` when the deposit was flagged, so the caller can hold it in
+/// `pending` instead of crediting `available`.
 async fn flag_if_anomalous(
     db: &PgPool,
     payment_id: uuid::Uuid,
     merchant_id: uuid::Uuid,
     d: &DetectedDeposit,
+    limits: DepositAnomalyThresholds,
 ) -> Result<(), String> {
+) -> Result<bool, String> {
     let limits = anomaly_thresholds();
     let hourly = payments::deposits_in_last_hour(db, merchant_id, &d.asset)
         .await
@@ -231,7 +243,7 @@ async fn flag_if_anomalous(
         reasons.push("hourly_volume_exceeds_threshold");
     }
     if reasons.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     tracing::warn!(
         payment_id = %payment_id,
@@ -244,7 +256,7 @@ async fn flag_if_anomalous(
     payments::flag_anomaly(db, payment_id, &reasons)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 /// Normalises an asset code for comparison: the native asset is reported by
@@ -266,6 +278,14 @@ fn same_asset(a: &str, b: &str) -> bool {
 
 /// Processes a single detected deposit: records it, credits the wallet, and
 /// settles any matching pending payment request.
+async fn process_deposit(
+    db: &PgPool,
+    d: DetectedDeposit,
+    anomaly_thresholds: DepositAnomalyThresholds,
+) -> Result<(), String> {
+/// Processes a single detected deposit: records it, evaluates the anomaly
+/// check, credits the wallet (to `pending` when flagged, otherwise to
+/// `available`), and settles any matching pending payment request.
 async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> {
     let wallet = wallets::find_by_address(db, &d.address)
         .await
@@ -293,6 +313,10 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         }
     };
 
+    // Evaluate the anomaly check *before* crediting so a flagged deposit can
+    // be held in `pending` rather than landing directly in `available`.
+    let flagged = flag_if_anomalous(db, payment.id, wallet.merchant_id, &d).await?;
+
     let update = UpdateBalance {
         wallet_id: wallet.id,
         asset: d.asset.clone(),
@@ -302,7 +326,16 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?;
 
-    flag_if_anomalous(db, payment.id, wallet.merchant_id, &d).await?;
+    flag_if_anomalous(db, payment.id, wallet.merchant_id, &d, anomaly_thresholds).await?;
+    if flagged {
+        balances::apply_pending_delta(db, &update)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        balances::apply_delta(db, &update)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Settle a matching pending payment request. The request may have been
     // created with `asset = 'native'` while Horizon reports `XLM`, so match
@@ -329,6 +362,7 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         }
     }
 
+    crate::metrics::inc_deposits_processed();
     Ok(())
 }
 
@@ -352,5 +386,54 @@ mod tests {
         assert_eq!(normalise_asset("NATIVE"), "XLM");
         assert_eq!(normalise_asset("XLM"), "XLM");
         assert_eq!(normalise_asset("USDC"), "USDC");
+    }
+
+    /// A deposit above the single-deposit threshold must be held in `pending`
+    /// and must not increase the wallet's `available` balance.
+    #[tokio::test]
+    async fn anomalous_deposit_lands_in_pending_not_available() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let limits = anomaly_thresholds();
+        let amount = limits.max_single_stroops + 1;
+
+        let merchant = crate::models::NewMerchant {
+            name: "anomaly-test".to_string(),
+            email: "anomaly@example.com".to_string(),
+            api_key_hash: "hash".to_string(),
+            webhook_url: None,
+        };
+        let merchant = crate::services::merchants::create(&db, &merchant)
+            .await
+            .expect("create merchant");
+        let wallet = crate::services::wallets::create(
+            &db,
+            merchant.id,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "XLM",
+        )
+        .await
+        .expect("create wallet");
+
+        let deposit = DetectedDeposit {
+            address: wallet.address.clone(),
+            tx_hash: "anomaly-tx-hash".to_string(),
+            from_address: "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            asset: "XLM".to_string(),
+            amount_stroops: amount,
+            memo: None,
+        };
+        process_deposit(&db, deposit).await.expect("process deposit");
+
+        let balances = crate::services::balances::get_balances(&db, wallet.id)
+            .await
+            .expect("get balances");
+        let entry = balances
+            .iter()
+            .find(|b| same_asset(&b.asset, "XLM"))
+            .expect("balance entry");
+        assert_eq!(entry.available_stroops, 0, "flagged deposit must not be available");
+        assert_eq!(entry.pending_stroops, amount, "flagged deposit must be pending");
     }
 }

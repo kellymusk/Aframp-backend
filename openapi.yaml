@@ -632,6 +632,19 @@ paths:
           schema:
             type: string
             example: cNGN
+        - name: description
+          in: query
+          required: false
+          description: >
+            Only requests whose `description` starts with this text
+            (case-insensitive prefix match, e.g. an order number). `%` and
+            `_` are matched literally. Surrounding whitespace is trimmed and a
+            blank value is ignored; longer than 255 characters is a `400` on
+            this field.
+          schema:
+            type: string
+            maxLength: 255
+            example: ORD-1042
       responses:
         '200':
           description: Payment requests, newest first
@@ -833,7 +846,9 @@ paths:
       description: >
         Supports conditional requests: send back the `ETag` from a prior
         response as `If-None-Match` to get `304 Not Modified` when nothing
-        changed.
+        changed. Each payment includes `payment_request_id` (nullable) so a
+        merchant can link a transaction to the payment request it fulfilled
+        without a separate `GET /payment-requests` lookup.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -841,8 +856,15 @@ paths:
         - name: asset
           in: query
           required: false
-          description: Only return payments in this asset (exact match, e.g. XLM, cNGN).
-          schema: { type: string }
+          description: >
+            Only return payments in this asset (exact match, e.g. `XLM`, `cNGN`,
+            `USDC`). Case-sensitive; stored verbatim on the payment row. An
+            unrecognised value returns an empty list rather than a `400` — the
+            set of valid assets is open-ended. When combined with `cursor`, the
+            cursor still applies; the filter narrows the result set.
+          schema:
+            type: string
+            example: cNGN
         - name: status
           in: query
           required: false
@@ -898,6 +920,31 @@ paths:
           description: Not Modified — client's cached copy is still current
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /transactions/{id}:
+    get:
+      tags: [Money]
+      summary: Read one detected payment
+      description: >
+        Returns a single payment by id, scoped to the authenticated merchant
+        (another merchant's payment answers 404, exactly as a nonexistent id
+        does). The response includes `payment_request_id` (nullable) when the
+        deposit fulfilled a payment request, enabling reconciliation without a
+        separate `GET /payment-requests` lookup.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Payment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /analytics:
     get:
@@ -1034,6 +1081,81 @@ paths:
                     count: 1
                     total_stroops: 5000000
                     asset: XLM
+        '400':
+          description: >
+            INVALID_PARAMETERS — malformed `from`/`to` date, `from` is after
+            `to`, or the window exceeds 366 days.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /analytics/payments/summary:
+    get:
+      tags: [Analytics]
+      summary: Confirmed payment totals per asset for a date range
+      description: >
+        Rolls the authenticated merchant's confirmed payments in the requested
+        window up into one entry per asset: total volume (integer stroops),
+        payment count, and the sparse per-day rows behind them. Only payments
+        with status `confirmed` are counted. Dates are UTC calendar days.
+
+
+        Volume is reported per asset only — stroop amounts of different assets
+        are not additive — while `count` at the top level is the number of
+        confirmed payments across every asset.
+
+
+        Same `from`/`to` semantics as `GET /analytics/payments`: both are
+        inclusive `YYYY-MM-DD` dates, `to` defaults to today, `from` defaults to
+        `to` minus 29 days, and a window wider than 366 days returns 400
+        INVALID_PARAMETERS. Proposed in `docs/proposals/1494-analytics-payments-summary.md`.
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: Start date, inclusive (`YYYY-MM-DD`, UTC). Defaults to `to` minus 29 days.
+          schema:
+            type: string
+            format: date
+            example: '2026-09-19'
+        - name: to
+          in: query
+          required: false
+          description: End date, inclusive (`YYYY-MM-DD`, UTC). Defaults to today.
+          schema:
+            type: string
+            format: date
+            example: '2026-10-19'
+      responses:
+        '200':
+          description: Per-asset confirmed payment totals for the window.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentSummary' }
+              example:
+                from: '2026-09-19'
+                to: '2026-10-19'
+                count: 6
+                assets:
+                  - asset: cNGN
+                    total_stroops: 70000000
+                    count: 2
+                    days:
+                      - date: '2026-10-02'
+                        total_stroops: 70000000
+                        count: 2
+                  - asset: XLM
+                    total_stroops: 35000000
+                    count: 4
+                    days:
+                      - date: '2026-10-01'
+                        total_stroops: 30000000
+                        count: 3
+                      - date: '2026-10-03'
+                        total_stroops: 5000000
+                        count: 1
         '400':
           description: >
             INVALID_PARAMETERS — malformed `from`/`to` date, `from` is after
@@ -1283,12 +1405,27 @@ paths:
         with `status = 'failed'`), so an operator can alert them before they
         silently miss `payment.confirmed` notifications. Only merchants at or
         above the consecutive-failure threshold are listed; a healthy merchant
-        is omitted rather than returned with a zero count. Ordered by
-        `consecutive_failures` descending.
+        is omitted rather than returned with a zero count. A webhook is
+        unhealthy when it has at least `threshold` deliveries and its newest
+        `threshold` deliveries all failed — a webhook with no deliveries, or
+        whose most recent delivery succeeded, is healthy. Ordered by
+        `last_failure_at` descending.
       security:
         - adminBearerAuth: []
         - adminCookieAuth: []
       x-admin-roles: [super_admin, support]
+      parameters:
+        - name: threshold
+          in: query
+          required: false
+          description: >
+            Consecutive failed deliveries that make a webhook unhealthy.
+            Defaults to 5 (`UNHEALTHY_FAILURE_THRESHOLD`).
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            default: 5
       responses:
         '200':
           description: Merchants with failing webhooks
@@ -1297,6 +1434,11 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/AdminWebhookHealthRow' }
+        '400':
+          description: INVALID_PARAMETERS — `threshold` is less than 1 or not an integer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -1427,7 +1569,8 @@ paths:
         The withdrawal returned by POST /withdraw, by id — poll this instead of
         re-reading the whole list to watch a single payout's status. Scoped to
         the authenticated merchant: another merchant's withdrawal answers 404,
-        exactly as a nonexistent id does.
+        exactly as a nonexistent id does (IDOR protection — merchant_id is part
+        of the lookup query). See docs/proposals/1261-withdrawal-lookup-endpoint.md.
       parameters:
         - name: id
           in: path
@@ -1438,10 +1581,17 @@ paths:
           description: Withdrawal
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Withdrawal' }
+              schema: { $ref: '#/components/schemas/WithdrawalView' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: >
+            WITHDRAWAL_NOT_FOUND — no withdrawal with this id for the
+            authenticated merchant. A withdrawal belonging to another merchant
+            is reported as not found, indistinguishable from a nonexistent id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
 
   /health/detailed:
     get:
@@ -2241,6 +2391,49 @@ components:
             docs/proposals/1497-balance-last-deposit-at.md.
           example: '2026-10-01T12:34:56Z'
 
+    PaymentSummary:
+      type: object
+      required: [from, to, count, assets]
+      properties:
+        from: { type: string, format: date, description: Actual start date used (after defaulting), inclusive. }
+        to: { type: string, format: date, description: Actual end date used (after defaulting), inclusive. }
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Confirmed payments in the window, across every asset.
+        assets:
+          type: array
+          description: >
+            One entry per asset with at least one confirmed payment, ordered by
+            `total_stroops` descending (ties by `asset` ascending). Always an
+            array — an empty window yields `[]`, never `null`.
+          items: { $ref: '#/components/schemas/AssetPaymentSummary' }
+
+    AssetPaymentSummary:
+      type: object
+      required: [asset, total_stroops, count, days]
+      properties:
+        asset: { type: string, example: XLM }
+        total_stroops:
+          type: integer
+          format: int64
+          description: Sum of confirmed payment amounts for this asset, in stroops.
+        count:
+          type: integer
+          format: int64
+          description: Number of confirmed payments for this asset.
+        days:
+          type: array
+          description: Days with at least one confirmed payment for this asset, `date` ascending.
+          items:
+            type: object
+            required: [date, total_stroops, count]
+            properties:
+              date: { type: string, format: date }
+              total_stroops: { type: integer, format: int64 }
+              count: { type: integer, format: int64 }
+
     Payment:
       type: object
       required: [id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, payment_type, created_at, updated_at]
@@ -2272,12 +2465,22 @@ components:
             `deposit` is a customer payment into the merchant's custodial wallet.
             `sweep` is an internal transfer that moves the balance to the platform's
             settlement wallet; sweeps reduce the custodial balance and are not
-            customer revenue. Null for rows that pre-date the #1464 migration.
-          nullable: true
+            customer revenue. Rows that pre-date the #1464 migration read as
+            `deposit` (the column default). Also the last column of the CSV export.
           example: deposit
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         flagged: { type: boolean, description: Deposit exceeded an anomaly threshold and is under review; it is still credited. }
+        payment_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            The payment request this deposit fulfilled, when one was matched
+            (set by the blockchain worker when the deposit is correlated to a
+            payment request). Null for deposits that did not fulfil a payment
+            request, and for rows that pre-date correlation tracking.
+          example: 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
 
     DailyPaymentAggregate:
       type: object
@@ -2360,6 +2563,35 @@ components:
           type: string
           description: Exactly 10 digits (NUBAN).
           example: '0123456789'
+
+    WithdrawalView:
+      type: object
+      required: [id, merchant_id, amount_stroops, asset, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        merchant_id: { type: string, format: uuid }
+        amount_stroops:
+          type: integer
+          format: int64
+          minimum: 1
+          description: "Amount withdrawn in stroops (1 XLM = 10,000,000 stroops)."
+          example: 500000000
+        asset: { type: string, example: cNGN }
+        status: { type: string, enum: [pending, processing, completed, failed] }
+        provider: { type: string, nullable: true, example: paystack }
+        provider_reference: { type: string, nullable: true }
+        bank_code: { type: string, nullable: true }
+        account_number:
+          type: string
+          nullable: true
+          description: Masked destination account number in ****1234 format.
+          example: '****6789'
+        failure_reason:
+          type: string
+          nullable: true
+          description: Provider's own wording on a failed payout. Show this to the merchant.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
 
     Withdrawal:
       type: object
@@ -2463,10 +2695,9 @@ components:
 
     AdminWebhookHealthRow:
       type: object
-      required: [merchant_id, merchant_name, url, consecutive_failures, last_failed_at]
+      required: [merchant_id, url, consecutive_failures, last_failure_at]
       properties:
         merchant_id: { type: string, format: uuid }
-        merchant_name: { type: string }
         url:
           type: string
           format: uri
@@ -2474,16 +2705,12 @@ components:
         consecutive_failures:
           type: integer
           minimum: 1
-          description: Number of most recent deliveries that failed back to back.
+          description: Number of most recent deliveries that failed back to back (equals `threshold`).
           example: 5
-        last_failed_at:
+        last_failure_at:
           type: string
           format: date-time
-          description: When the most recent failed delivery was attempted.
-        last_status_code:
-          type: integer
-          nullable: true
-          description: HTTP status returned by the endpoint on the last attempt, if any.
+          description: When the most recent failed delivery was recorded.
 
     AdminMerchantRow:
       type: object

@@ -854,6 +854,7 @@ All filters combine with each other and with pagination: keep sending the same `
     "status": "confirmed",
     "confirmations": 0,
     "payment_type": "deposit",
+    "payment_request_id": "26b6e670-a8b1-471d-ab0f-773a9a318a6a",
     "created_at": "2026-08-13T13:54:20.123456Z",
     "updated_at": "2026-08-13T13:54:20.987654Z"
   }
@@ -861,6 +862,8 @@ All filters combine with each other and with pagination: keep sending the same `
 ```
 
 `status` is one of `detected` → `verified` → `confirmed`, or `failed`. `tx_hash` is a real Stellar hash — link it to an explorer (`https://stellar.expert/explorer/testnet/tx/{tx_hash}`).
+
+`payment_request_id` is the UUID of the payment request this deposit fulfilled, or `null` when the deposit was not linked to a payment request (e.g. a payment sent without the request's memo, or a `sweep`). Use it to reconcile a transaction against the invoice that triggered it without a separate `GET /payment-requests` lookup.
 
 `payment_type` is `"deposit"` for a customer payment into the merchant's wallet, or `"sweep"` for an internal transfer that moves the balance to the platform's settlement wallet. Use this field to distinguish the two in reconciliation — sweeps reduce the custodial balance and are not customer revenue.
 
@@ -1208,6 +1211,45 @@ Each item in `summary` (one per asset with at least one confirmed payment in the
 |--------|------|------|
 | `400` | `INVALID_PARAMETERS` | Malformed date, `from` after `to`, or window > 366 days. |
 | `401` | `INVALID_CREDENTIALS` | Missing or expired token. |
+
+---
+
+### `GET /analytics/payments/summary`
+Auth required. Confirmed payment totals for a date range, rolled up per asset. Takes the same `from` / `to` query parameters (inclusive `YYYY-MM-DD`, UTC), defaults, and 366-day limit as `GET /analytics/payments`.
+
+```json
+{
+  "from": "2026-09-19",
+  "to": "2026-10-19",
+  "count": 6,
+  "assets": [
+    {
+      "asset": "cNGN",
+      "total_stroops": 70000000,
+      "count": 2,
+      "days": [{ "date": "2026-10-02", "total_stroops": 70000000, "count": 2 }]
+    },
+    {
+      "asset": "XLM",
+      "total_stroops": 35000000,
+      "count": 4,
+      "days": [
+        { "date": "2026-10-01", "total_stroops": 30000000, "count": 3 },
+        { "date": "2026-10-03", "total_stroops": 5000000, "count": 1 }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `count` | integer | Confirmed payments in the window, across every asset. |
+| `assets` | array | One entry per asset with at least one confirmed payment, largest `total_stroops` first. Always an array — `[]` when the window is empty. |
+| `assets[].total_stroops` | integer | Confirmed volume for that asset. Volume is only given per asset because amounts in different assets can't be added together. |
+| `assets[].days` | array | Days with at least one confirmed payment for that asset, ascending by `date`. |
+
+Errors are the same as `GET /analytics/payments`.
 
 ---
 
