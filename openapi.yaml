@@ -846,7 +846,9 @@ paths:
       description: >
         Supports conditional requests: send back the `ETag` from a prior
         response as `If-None-Match` to get `304 Not Modified` when nothing
-        changed.
+        changed. Each payment includes `payment_request_id` (nullable) so a
+        merchant can link a transaction to the payment request it fulfilled
+        without a separate `GET /payment-requests` lookup.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -854,8 +856,15 @@ paths:
         - name: asset
           in: query
           required: false
-          description: Only return payments in this asset (exact match, e.g. XLM, cNGN).
-          schema: { type: string }
+          description: >
+            Only return payments in this asset (exact match, e.g. `XLM`, `cNGN`,
+            `USDC`). Case-sensitive; stored verbatim on the payment row. An
+            unrecognised value returns an empty list rather than a `400` — the
+            set of valid assets is open-ended. When combined with `cursor`, the
+            cursor still applies; the filter narrows the result set.
+          schema:
+            type: string
+            example: cNGN
         - name: status
           in: query
           required: false
@@ -911,6 +920,31 @@ paths:
           description: Not Modified — client's cached copy is still current
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /transactions/{id}:
+    get:
+      tags: [Money]
+      summary: Read one detected payment
+      description: >
+        Returns a single payment by id, scoped to the authenticated merchant
+        (another merchant's payment answers 404, exactly as a nonexistent id
+        does). The response includes `payment_request_id` (nullable) when the
+        deposit fulfilled a payment request, enabling reconciliation without a
+        separate `GET /payment-requests` lookup.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Payment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /analytics:
     get:
@@ -1440,7 +1474,8 @@ paths:
         The withdrawal returned by POST /withdraw, by id — poll this instead of
         re-reading the whole list to watch a single payout's status. Scoped to
         the authenticated merchant: another merchant's withdrawal answers 404,
-        exactly as a nonexistent id does.
+        exactly as a nonexistent id does (IDOR protection — merchant_id is part
+        of the lookup query). See docs/proposals/1261-withdrawal-lookup-endpoint.md.
       parameters:
         - name: id
           in: path
@@ -1451,10 +1486,17 @@ paths:
           description: Withdrawal
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Withdrawal' }
+              schema: { $ref: '#/components/schemas/WithdrawalView' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: >
+            WITHDRAWAL_NOT_FOUND — no withdrawal with this id for the
+            authenticated merchant. A withdrawal belonging to another merchant
+            is reported as not found, indistinguishable from a nonexistent id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
 
   /health/detailed:
     get:
@@ -2271,6 +2313,16 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         flagged: { type: boolean, description: Deposit exceeded an anomaly threshold and is under review; it is still credited. }
+        payment_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            The payment request this deposit fulfilled, when one was matched
+            (set by the blockchain worker when the deposit is correlated to a
+            payment request). Null for deposits that did not fulfil a payment
+            request, and for rows that pre-date correlation tracking.
+          example: 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d
 
     DailyPaymentAggregate:
       type: object
@@ -2353,6 +2405,35 @@ components:
           type: string
           description: Exactly 10 digits (NUBAN).
           example: '0123456789'
+
+    WithdrawalView:
+      type: object
+      required: [id, merchant_id, amount_stroops, asset, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        merchant_id: { type: string, format: uuid }
+        amount_stroops:
+          type: integer
+          format: int64
+          minimum: 1
+          description: "Amount withdrawn in stroops (1 XLM = 10,000,000 stroops)."
+          example: 500000000
+        asset: { type: string, example: cNGN }
+        status: { type: string, enum: [pending, processing, completed, failed] }
+        provider: { type: string, nullable: true, example: paystack }
+        provider_reference: { type: string, nullable: true }
+        bank_code: { type: string, nullable: true }
+        account_number:
+          type: string
+          nullable: true
+          description: Masked destination account number in ****1234 format.
+          example: '****6789'
+        failure_reason:
+          type: string
+          nullable: true
+          description: Provider's own wording on a failed payout. Show this to the merchant.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
 
     Withdrawal:
       type: object

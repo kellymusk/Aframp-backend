@@ -64,3 +64,23 @@ verifying. They are kept only as long as they are useful:
 So no terminal challenge outlives its 24-hour window by more than about an
 hour while the service is running. Challenges that are still live (not yet
 consumed and not yet expired) are never purged.
+## NUBAN / account number data-handling policy
+
+Withdrawal records store the full, raw NUBAN (account number) in the `withdrawals` table.
+This is required so that payout submission and reconciliation jobs can reference the exact
+destination account. Raw account numbers are therefore treated as sensitive data:
+
+- **Storage:** the raw account number is persisted only in the `withdrawals` table. It must
+  never be copied into logs, error messages, analytics events, or any other table.
+- **Internal access:** the raw value is exposed only to the payout provider integration and
+  the reconciliation paths that must submit or match a payout. Service-layer queries such as
+  `withdrawal_by_id_for_merchant` and `withdrawals_by_merchant_cursor` in
+  `src/services/withdrawals.rs` return the `Withdrawal` model and are internal-only; callers
+  must not serialize the raw field directly.
+- **API responses:** every merchant-facing and admin API response must mask the account
+  number. Masking is defined as `****` followed by the last four digits (for example
+  `****6789`). `src/api/withdrawals.rs` → `to_view()` applies this masking for merchant
+  responses, and admin rows (such as `AdminWithdrawalRow` in `src/api/admin.rs`) must apply
+  the same masking before the value leaves the process.
+- **Tests:** a test asserts that merchant-facing withdrawal endpoints never return a full
+  account number, so any regression that surfaces the raw value fails CI.

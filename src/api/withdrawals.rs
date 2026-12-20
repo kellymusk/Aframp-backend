@@ -275,7 +275,7 @@ fn to_view(withdrawal: &Withdrawal) -> WithdrawalView {
 /// Values shorter than four characters are not valid NUBANs and would leak
 /// their entire contents if we naively sliced the tail, so they are fully
 /// masked instead.
-fn mask_account_number(account_number: &str) -> String {
+pub(crate) fn mask_account_number(account_number: &str) -> String {
     if account_number.len() < 4 {
         return "[MASKED]".to_string();
     }

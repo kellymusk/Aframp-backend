@@ -121,6 +121,120 @@ async fn signup_duplicate_email_conflicts_after_verification() {
     assert_eq!(conflict["code"], "EMAIL_TAKEN");
 }
 
+/// #1560 — a `+bypass` alias must not slip past the normalised uniqueness
+/// check when the base address is already registered.
+#[tokio::test]
+async fn signup_plus_alias_rejected_when_base_email_exists() {
+    let app = app().await;
+    let unique = Uuid::new_v4().simple().to_string();
+    let base_email = format!("alice+{unique}@example.com");
+    let (_, phone_number, normalized_phone) = fresh_identity("aliasbase");
+
+    let (status, challenge) = send(
+        app.clone(),
+        "POST",
+        "/signup",
+        None,
+        Some(json!({
+            "email": base_email,
+            "password": "Password123!",
+            "name": "Alice",
+            "phone_number": phone_number
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "signup failed: {challenge}");
+    let code = extract_otp_code(&aframp::otp::mock::last_message_for(&normalized_phone).unwrap());
+    let (status, verified) = send(
+        app.clone(),
+        "POST",
+        "/verify-otp",
+        None,
+        Some(json!({ "challenge_id": challenge["challenge_id"], "code": code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify-otp failed: {verified}");
+
+    // A plus-extension alias of the same address must be rejected.
+    let (_, other_phone, _) = fresh_identity("aliasbypass");
+    let (status, conflict) = send(
+        app.clone(),
+        "POST",
+        "/signup",
+        None,
+        Some(json!({
+            "email": format!("alice+bypass+{unique}@example.com"),
+            "password": "Password123!",
+            "name": "Alice Bypass",
+            "phone_number": other_phone
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "plus-extension alias must not bypass uniqueness: {conflict}"
+    );
+    assert_eq!(conflict["code"], "EMAIL_TAKEN");
+}
+
+/// #1561 — the full signup OTP verification flow issues a session and a
+/// merchant, and the challenge is consumed exactly once.
+#[tokio::test]
+async fn signup_otp_verification_flow_issues_session_and_merchant() {
+    let app = app().await;
+    let (email, phone_number, normalized_phone) = fresh_identity("fullflow");
+
+    let (status, challenge) = send(
+        app.clone(),
+        "POST",
+        "/signup",
+        None,
+        Some(json!({
+            "email": email,
+            "password": "Password123!",
+            "name": "Full Flow",
+            "phone_number": phone_number
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "signup failed: {challenge}");
+    assert!(challenge.get("token").is_none());
+    let challenge_id = challenge["challenge_id"].as_str().unwrap();
+
+    let code = extract_otp_code(&aframp::otp::mock::last_message_for(&normalized_phone).unwrap());
+    let (status, verified) = send(
+        app.clone(),
+        "POST",
+        "/verify-otp",
+        None,
+        Some(json!({ "challenge_id": challenge_id, "code": code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify-otp failed: {verified}");
+    assert!(verified["token"].as_str().unwrap().len() > 10);
+    assert!(verified["user_id"].as_str().is_some());
+    assert!(verified["merchant_id"].as_str().is_some());
+
+    // The issued token authenticates and reflects the verified identity.
+    let token = verified["token"].as_str().unwrap();
+    let (status, me) = send(app.clone(), "GET", "/me", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "me failed: {me}");
+    assert_eq!(me["email"], email);
+    assert_eq!(me["merchant_id"], verified["merchant_id"]);
+
+    // Replaying the same challenge is rejected.
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/verify-otp",
+        None,
+        Some(json!({ "challenge_id": challenge_id, "code": code })),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn signup_weak_password_rejected() {
     let app = app().await;
