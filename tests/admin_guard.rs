@@ -21,6 +21,7 @@ const ADMIN_DATA_ROUTES: &[&str] = &[
     "/admin/transactions",
     "/admin/withdrawals",
     "/admin/payment-requests",
+    "/admin/webhooks/health",
 ];
 
 /// The subset of [`ADMIN_DATA_ROUTES`] that return lists.
@@ -193,6 +194,64 @@ async fn admin_dashboard_sends_security_headers() {
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     assert_eq!(headers["x-frame-options"], "DENY");
     assert_eq!(headers["x-content-type-options"], "nosniff");
+}
+
+/// The CSP on `GET /admin` must pin the SHA-256 of the exact inline script
+/// the same response serves (#1592), so the page's own script runs and any
+/// other inline script is blocked.
+#[tokio::test]
+async fn admin_dashboard_csp_pins_the_served_script_hash() {
+    use sha2::Digest;
+    use tower::ServiceExt;
+
+    let app = aframp::router(common::state().await);
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+
+    let start = html.find("<script>").expect("inline script") + "<script>".len();
+    let end = start + html[start..].find("</script>").expect("closing tag");
+    let digest = sha2::Sha256::digest(html[start..end].as_bytes());
+    let expected = format!("script-src 'sha256-{}'", base64_std(&digest));
+    assert!(csp.contains(&expected), "expected {expected} in {csp}");
+    assert!(!csp.contains("script-src 'unsafe-inline'"), "{csp}");
+}
+
+/// Standard padded base64, enough to render a CSP hash source.
+fn base64_std(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// Creates a user (via the merchant signup flow) and returns its email and

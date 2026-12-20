@@ -159,15 +159,30 @@ pub async fn payment_requests(
     Ok(Json(page))
 }
 
+/// Query parameters for `GET /admin/webhooks/health`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct WebhookHealthParams {
+    /// Consecutive failed deliveries that make a webhook unhealthy. Defaults
+    /// to [`merchant_webhooks::UNHEALTHY_FAILURE_THRESHOLD`]; must be >= 1.
+    pub threshold: Option<i64>,
+}
+
 /// `GET /admin/webhooks/health` — list merchants whose webhook endpoint has
 /// failed `threshold` or more consecutive deliveries. Surfaces silent webhook
 /// outages so operators can alert the merchant.
 pub async fn webhooks_health(
     State(state): State<AppState>,
     admin: AdminUser,
-) -> ApiResult<Json<Vec<merchant_webhooks::WebhookHealthRow>>> {
+    Query(params): Query<WebhookHealthParams>,
+) -> ApiResult<Json<Vec<merchant_webhooks::UnhealthyWebhook>>> {
     admin.require_pii()?;
-    let rows = merchant_webhooks::unhealthy_merchants(&state.db)
+    if matches!(params.threshold, Some(t) if t < 1) {
+        return Err(bad_request(
+            ErrorCode::InvalidParameters,
+            "threshold must be at least 1",
+        ));
+    }
+    let rows = merchant_webhooks::unhealthy_webhooks(&state.db, params.threshold)
         .await
         .map_err(internal)?;
     Ok(Json(rows))
@@ -241,7 +256,7 @@ pub async fn dashboard() -> impl axum::response::IntoResponse {
     use axum::http::header;
     (
         [
-            (header::CONTENT_SECURITY_POLICY, dashboard_csp()),
+            (header::CONTENT_SECURITY_POLICY, DASHBOARD_CSP),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "strict-origin-when-cross-origin"),
@@ -255,10 +270,261 @@ const DASHBOARD_HTML: &str = include_str!("admin_dashboard.html");
 /// The dashboard is a single self-contained page with one inline `<script>`,
 /// so the policy allows exactly that script by hash (any injected script is
 /// blocked) and inline styles, and nothing from other origins.
-fn dashboard_csp() -> &'static str {
-    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CSP.get_or_init(|| {
-        let script = inline_script(DASHBOARD_HTML).expect("admin dashboard has an inline script");
-        let digest = <sha2::Sha256 as sha2::Dig
+///
+/// The hash is computed by `const fn`s below from the `include_str!`-ed page,
+/// so the policy is a true compile-time constant: editing
+/// `admin_dashboard.html` changes the hash in the same build, and there is no
+/// runtime state that could drift from the served markup.
+pub const DASHBOARD_CSP: &str = match core::str::from_utf8(&CSP_BYTES) {
+    Ok(csp) => csp,
+    Err(_) => panic!("admin dashboard CSP is not valid UTF-8"),
+};
 
-/* … truncated 1933 chars — edit only what you need near the top … */
+const CSP_PREFIX: &str = "default-src 'self'; script-src 'sha256-";
+const CSP_SUFFIX: &str = "'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                          frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// Length of a base64-encoded SHA-256 digest (32 bytes, one `=` of padding).
+const SHA256_B64_LEN: usize = 44;
+const CSP_LEN: usize = CSP_PREFIX.len() + SHA256_B64_LEN + CSP_SUFFIX.len();
+
+/// Byte range of the inline script body, between `<script>` and `</script>`.
+#[allow(long_running_const_eval)]
+const SCRIPT_RANGE: (usize, usize) = inline_script_range(DASHBOARD_HTML.as_bytes());
+#[allow(long_running_const_eval)]
+const SCRIPT_SHA256: [u8; 32] =
+    sha256(DASHBOARD_HTML.as_bytes(), SCRIPT_RANGE.0, SCRIPT_RANGE.1);
+const CSP_BYTES: [u8; CSP_LEN] = build_csp(&base64_sha256(&SCRIPT_SHA256));
+
+const fn build_csp(hash_b64: &[u8; SHA256_B64_LEN]) -> [u8; CSP_LEN] {
+    let mut out = [0u8; CSP_LEN];
+    let mut o = 0;
+    let prefix = CSP_PREFIX.as_bytes();
+    let mut i = 0;
+    while i < prefix.len() {
+        out[o] = prefix[i];
+        o += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < SHA256_B64_LEN {
+        out[o] = hash_b64[i];
+        o += 1;
+        i += 1;
+    }
+    let suffix = CSP_SUFFIX.as_bytes();
+    i = 0;
+    while i < suffix.len() {
+        out[o] = suffix[i];
+        o += 1;
+        i += 1;
+    }
+    out
+}
+
+/// First index at or after `from` where `needle` occurs in `hay`. Fails the
+/// build if it is absent.
+const fn find(hay: &[u8], needle: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        let mut j = 0;
+        while j < needle.len() && hay[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("admin dashboard must contain exactly one inline <script>...</script>");
+}
+
+const fn inline_script_range(html: &[u8]) -> (usize, usize) {
+    let open = b"<script>";
+    let close = b"</script>";
+    let start = find(html, open, 0) + open.len();
+    let end = find(html, close, start);
+    (start, end)
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Byte `idx` of the SHA-256-padded message `data[start..start + len]`,
+/// whose padded length is `total`.
+const fn padded_byte(data: &[u8], start: usize, len: usize, total: usize, idx: usize) -> u8 {
+    if idx < len {
+        data[start + idx]
+    } else if idx == len {
+        0x80
+    } else if idx >= total - 8 {
+        let bit_len = (len as u64).wrapping_mul(8);
+        (bit_len >> (8 * (total - 1 - idx))) as u8
+    } else {
+        0
+    }
+}
+
+/// SHA-256 (FIPS 180-4) of `data[start..end]`, evaluable at compile time.
+const fn sha256(data: &[u8], start: usize, end: usize) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let len = end - start;
+    let total = (len + 9).div_ceil(64) * 64;
+
+    let mut block = 0;
+    while block < total {
+        let mut w = [0u32; 64];
+        let mut t = 0;
+        while t < 16 {
+            let base = block + t * 4;
+            w[t] = ((padded_byte(data, start, len, total, base) as u32) << 24)
+                | ((padded_byte(data, start, len, total, base + 1) as u32) << 16)
+                | ((padded_byte(data, start, len, total, base + 2) as u32) << 8)
+                | (padded_byte(data, start, len, total, base + 3) as u32);
+            t += 1;
+        }
+        while t < 64 {
+            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[t - 7])
+                .wrapping_add(s1);
+            t += 1;
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        let mut i = 0;
+        while i < 64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+            i += 1;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+        block += 64;
+    }
+
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 8 {
+        let bytes = h[i].to_be_bytes();
+        out[i * 4] = bytes[0];
+        out[i * 4 + 1] = bytes[1];
+        out[i * 4 + 2] = bytes[2];
+        out[i * 4 + 3] = bytes[3];
+        i += 1;
+    }
+    out
+}
+
+/// Standard (RFC 4648, padded) base64 of a 32-byte digest.
+const fn base64_sha256(digest: &[u8; 32]) -> [u8; SHA256_B64_LEN] {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = [b'='; SHA256_B64_LEN];
+    let mut i = 0;
+    let mut o = 0;
+    while i < 32 {
+        let b0 = digest[i] as u32;
+        let b1 = if i + 1 < 32 { digest[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < 32 { digest[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out[o] = ALPHABET[((n >> 18) & 63) as usize];
+        out[o + 1] = ALPHABET[((n >> 12) & 63) as usize];
+        if i + 1 < 32 {
+            out[o + 2] = ALPHABET[((n >> 6) & 63) as usize];
+        }
+        if i + 2 < 32 {
+            out[o + 3] = ALPHABET[(n & 63) as usize];
+        }
+        i += 3;
+        o += 4;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b64(data: &[u8]) -> String {
+        let digest = sha256(data, 0, data.len());
+        String::from_utf8(base64_sha256(&digest).to_vec()).unwrap()
+    }
+
+    #[test]
+    fn const_sha256_matches_known_vectors() {
+        assert_eq!(b64(b""), "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+        assert_eq!(b64(b"abc"), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+    }
+
+    #[test]
+    fn const_sha256_matches_sha2_across_block_boundaries() {
+        use sha2::Digest;
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 31 % 251) as u8).collect();
+        for len in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 300] {
+            let expected = sha2::Sha256::digest(&data[..len]);
+            assert_eq!(&sha256(&data, 0, len)[..], expected.as_slice(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn dashboard_csp_pins_the_served_inline_script_hash() {
+        use sha2::Digest;
+        let start = DASHBOARD_HTML.find("<script>").unwrap() + "<script>".len();
+        let end = start + DASHBOARD_HTML[start..].find("</script>").unwrap();
+        let expected = sha2::Sha256::digest(&DASHBOARD_HTML.as_bytes()[start..end]);
+        assert_eq!(&SCRIPT_SHA256[..], expected.as_slice());
+
+        let hash = String::from_utf8(base64_sha256(&SCRIPT_SHA256).to_vec()).unwrap();
+        assert!(
+            DASHBOARD_CSP.contains(&format!("script-src 'sha256-{hash}'")),
+            "{DASHBOARD_CSP}"
+        );
+        assert!(DASHBOARD_CSP.starts_with("default-src 'self'"));
+        assert!(DASHBOARD_CSP.contains("frame-ancestors 'none'"));
+        assert!(
+            !DASHBOARD_CSP.contains("script-src 'unsafe-inline'"),
+            "inline scripts must not be allowed wholesale"
+        );
+    }
+}

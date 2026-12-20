@@ -1212,6 +1212,45 @@ Each item in `summary` (one per asset with at least one confirmed payment in the
 
 ---
 
+### `GET /analytics/payments/summary`
+Auth required. Confirmed payment totals for a date range, rolled up per asset. Takes the same `from` / `to` query parameters (inclusive `YYYY-MM-DD`, UTC), defaults, and 366-day limit as `GET /analytics/payments`.
+
+```json
+{
+  "from": "2026-09-19",
+  "to": "2026-10-19",
+  "count": 6,
+  "assets": [
+    {
+      "asset": "cNGN",
+      "total_stroops": 70000000,
+      "count": 2,
+      "days": [{ "date": "2026-10-02", "total_stroops": 70000000, "count": 2 }]
+    },
+    {
+      "asset": "XLM",
+      "total_stroops": 35000000,
+      "count": 4,
+      "days": [
+        { "date": "2026-10-01", "total_stroops": 30000000, "count": 3 },
+        { "date": "2026-10-03", "total_stroops": 5000000, "count": 1 }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `count` | integer | Confirmed payments in the window, across every asset. |
+| `assets` | array | One entry per asset with at least one confirmed payment, largest `total_stroops` first. Always an array — `[]` when the window is empty. |
+| `assets[].total_stroops` | integer | Confirmed volume for that asset. Volume is only given per asset because amounts in different assets can't be added together. |
+| `assets[].days` | array | Days with at least one confirmed payment for that asset, ascending by `date`. |
+
+Errors are the same as `GET /analytics/payments`.
+
+---
+
 ## Not available yet
 
 Worth knowing before you design around them:

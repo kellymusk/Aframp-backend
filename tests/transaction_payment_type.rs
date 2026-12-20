@@ -160,9 +160,59 @@ async fn legacy_row_without_payment_type_still_appears() {
         .find(|r| r["tx_hash"].as_str() == Some(&legacy_hash))
         .unwrap_or_else(|| panic!("legacy row not found in response: {body}"));
 
-    // payment_type must be present in the JSON object (may be null or "deposit").
-    assert!(
-        legacy_row.as_object().map_or(false, |o| o.contains_key("payment_type")),
-        "payment_type key missing from legacy row: {legacy_row}"
+    // Rows inserted without an explicit payment_type take the column default.
+    assert_eq!(
+        legacy_row["payment_type"].as_str(),
+        Some("deposit"),
+        "legacy row must default to payment_type = deposit: {legacy_row}"
     );
+}
+
+/// The real write paths must tag their rows: `record_sweep()` writes `sweep`,
+/// and the `RETURNING` row it hands back carries the field too, so callers
+/// (and the transactions response) never see a sweep labelled as a deposit.
+#[tokio::test]
+async fn record_sweep_is_reported_as_sweep() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+
+    let (token, merchant_id) = ensure_merchant(&app, "tx_record_sweep_type").await;
+
+    let (status, wallet) = send(
+        app.clone(),
+        "POST",
+        "/wallet/create",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet create failed: {wallet}");
+    let wallet_id: uuid::Uuid = wallet["id"].as_str().unwrap().parse().unwrap();
+    let wallet_address = wallet["address"].as_str().unwrap();
+
+    let sweep_hash = format!("tx_svc_sweep_{}", uuid::Uuid::new_v4().simple());
+    let sweep = aframp::services::payments::record_sweep(
+        &state.db,
+        merchant_id.parse().unwrap(),
+        wallet_id,
+        wallet_address,
+        &sweep_hash,
+        25_000_000,
+        "XLM",
+        "stellar",
+    )
+    .await
+    .expect("record_sweep failed");
+    assert_eq!(sweep.payment_type, "sweep");
+
+    let (status, body) = send(app.clone(), "GET", "/transactions", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "GET /transactions failed: {body}");
+    let row = body["data"]
+        .as_array()
+        .expect("data should be an array")
+        .iter()
+        .find(|r| r["tx_hash"].as_str() == Some(&sweep_hash))
+        .unwrap_or_else(|| panic!("sweep row not found in response: {body}"))
+        .clone();
+    assert_eq!(row["payment_type"].as_str(), Some("sweep"), "{row}");
 }

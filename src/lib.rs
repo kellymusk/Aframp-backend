@@ -280,6 +280,10 @@ pub fn router(state: AppState) -> axum::Router {
             "/analytics/payments",
             axum::routing::get(api::analytics::payments),
         )
+        .route(
+            "/analytics/payments/summary",
+            axum::routing::get(api::analytics::payments_summary),
+        )
         .route("/transactions", axum::routing::get(api::transactions::list))
         .route(
             "/transactions/export",
@@ -363,6 +367,10 @@ pub fn router(state: AppState) -> axum::Router {
         .route(
             "/admin/users/{id}/unlock",
             axum::routing::post(api::admin::unlock_user),
+        )
+        .route(
+            "/admin/webhooks/health",
+            axum::routing::get(api::admin::webhooks_health),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(
