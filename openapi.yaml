@@ -632,6 +632,19 @@ paths:
           schema:
             type: string
             example: cNGN
+        - name: description
+          in: query
+          required: false
+          description: >
+            Only requests whose `description` starts with this text
+            (case-insensitive prefix match, e.g. an order number). `%` and
+            `_` are matched literally. Surrounding whitespace is trimmed and a
+            blank value is ignored; longer than 255 characters is a `400` on
+            this field.
+          schema:
+            type: string
+            maxLength: 255
+            example: ORD-1042
       responses:
         '200':
           description: Payment requests, newest first

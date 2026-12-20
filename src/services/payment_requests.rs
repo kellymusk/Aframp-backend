@@ -267,6 +267,63 @@ pub async fn payment_requests_by_merchant(
     .await
 }
 
+/// Escapes `LIKE` wildcards (`%`, `_`) and the escape character itself so a
+/// merchant-supplied search term is matched literally.
+fn escape_like(term: &str) -> String {
+    let mut escaped = String::with_capacity(term.len());
+    for c in term.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// Keyset-paginated variant of [`payment_requests_by_merchant`]. Orders by
+/// `(created_at, id)` DESC so concurrent inserts can't shift rows across
+/// pages the way an OFFSET-based scan can. `status` filters on the status the
+/// API reports (see [`effective_status`]), so `expired` and `cancelled` match
+/// requests whose stored row still says `pending`. `description` is a
+/// case-insensitive prefix match (e.g. an order number), with `LIKE`
+/// wildcards in the term matched literally.
+#[allow(clippy::too_many_arguments)]
+pub async fn payment_requests_by_merchant_cursor(
+    db: &PgPool,
+    merchant_id: Uuid,
+    limit: i64,
+    cursor: Option<crate::pagination::Cursor>,
+    include_cancelled: bool,
+    status: Option<&str>,
+    description: Option<&str>,
+) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
+    let description_pattern = description.map(|d| format!("{}%", escape_like(d)));
+    sqlx::query_as::<_, PaymentRequestWithWallet>(&format!(
+        "SELECT {PR_WALLET_COLS}
+           FROM payment_requests pr
+           JOIN wallets w ON w.id = pr.wallet_id
+          WHERE pr.merchant_id = $1
+            AND ($2 OR pr.cancelled_at IS NULL)
+            AND ($3::timestamptz IS NULL OR (pr.created_at, pr.id) < ($3, $4::uuid))
+            AND ($5::text IS NULL OR
+                 CASE WHEN pr.cancelled_at IS NOT NULL THEN 'cancelled'
+                      WHEN pr.status = 'pending' AND pr.expires_at < now() THEN 'expired'
+                      ELSE pr.status END = $5)
+            AND ($6::text IS NULL OR pr.description ILIKE $6 ESCAPE '\\')
+          ORDER BY pr.created_at DESC, pr.id DESC
+          LIMIT $7"
+    ))
+    .bind(merchant_id)
+    .bind(include_cancelled)
+    .bind(cursor.as_ref().map(|c| c.created_at))
+    .bind(cursor.as_ref().map(|c| c.id))
+    .bind(status)
+    .bind(description_pattern)
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await
+}
+
 /// Finds a pending payment request by wallet address and memo, matching the
 /// asset in canonical form so a request stored as `native` still matches an
 /// incoming `XLM` deposit (and vice versa).

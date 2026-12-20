@@ -515,11 +515,17 @@ pub async fn find_by_idempotency_key(
 /// Paystack as the transfer reference) or, failing that, the transfer code.
 /// When `event` is given, the raw payload is recorded in `webhook_events`;
 /// a repeat delivery of an already-recorded event changes nothing.
+///
+/// `status` is a typed [`WithdrawalStatus`] so only valid values can reach the
+/// `withdrawals.status` column; map raw provider strings with
+/// [`WithdrawalStatus::from_provider_status`]. A non-terminal status moves the
+/// withdrawal to `processing` without a refund, and `pending` is never written
+/// back by a webhook.
 pub async fn reconcile_withdrawal_status(
     db: &PgPool,
     reference: Option<&str>,
     provider_reference: Option<&str>,
-    status: &str,
+    status: WithdrawalStatus,
     failure_reason: Option<&str>,
     event: Option<(&str, &serde_json::Value)>,
 ) -> Result<Option<Withdrawal>, sqlx::Error> {
@@ -578,7 +584,19 @@ pub async fn reconcile_withdrawal_status(
         return Ok(Some(current));
     }
 
-    let refund = matches!(status, "failed" | "reversed");
+    // Webhooks only ever move a withdrawal forward: an unexpected or
+    // non-terminal status leaves it in flight as `processing`.
+    let status = if status.is_terminal() {
+        status
+    } else {
+        WithdrawalStatus::Processing
+    };
+    let failure_reason = if status == WithdrawalStatus::Failed {
+        failure_reason
+    } else {
+        None
+    };
+    let refund = status == WithdrawalStatus::Failed;
 
     if refund {
         sqlx::query(
