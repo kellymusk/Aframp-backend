@@ -1607,6 +1607,66 @@ async fn get_withdrawal_by_id_is_scoped_to_the_merchant() {
     assert_eq!(json["code"], "WITHDRAWAL_NOT_FOUND");
 }
 
+/// #1570 — the merchant-facing API must never return a full NUBAN account
+/// number, neither in the list endpoint nor in the single-withdrawal lookup.
+#[tokio::test]
+async fn merchant_api_never_returns_full_account_number() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "masked_account_number").await;
+
+    sqlx::query(
+        "INSERT INTO balances (merchant_id, asset, available, pending)
+         VALUES ($1::uuid, 'cNGN', 5_000_000, 0)",
+    )
+    .bind(&merchant_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let full_account_number = "0123456789";
+    let (status, created) = send(
+        app.clone(),
+        "POST",
+        "/withdraw",
+        Some(&token),
+        Some(json!({
+            "amount_stroops": 2_000_000,
+            "asset": "cNGN",
+            "bank_code": "058",
+            "account_number": full_account_number
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap();
+
+    let (status, list) = send(app.clone(), "GET", "/withdrawals", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["account_number"], "****6789");
+    assert!(
+        !list.to_string().contains(full_account_number),
+        "list response must never contain the full account number: {list}"
+    );
+
+    let (status, fetched) = send(
+        app.clone(),
+        "GET",
+        &format!("/withdrawals/{id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["account_number"], "****6789");
+    assert!(
+        !fetched.to_string().contains(full_account_number),
+        "single-withdrawal response must never contain the full account number: {fetched}"
+    );
+}
+
 #[tokio::test]
 async fn concurrent_withdrawals_only_one_succeeds() {
     let state = state().await;

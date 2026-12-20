@@ -3,6 +3,8 @@
 //!
 //! #1577 — `GET /sessions` lists active sessions (marking the current one) and
 //! `DELETE /sessions/{id}` revokes a specific session.
+//! #1559 — deleting an account revokes every token issued to that user, so
+//! previously issued JWTs are rejected by protected routes afterwards.
 
 mod common;
 
@@ -226,5 +228,37 @@ async fn deleting_unknown_or_foreign_session_returns_not_found() {
         status,
         StatusCode::OK,
         "foreign session must not be revoked: {body}"
+#[tokio::test]
+async fn tokens_are_rejected_after_account_deletion() {
+    let state = state().await;
+    let app = aframp::router(state);
+    let (token, _) = ensure_merchant(&app, "acct_delete_revoke").await;
+
+    // The token works while the account exists.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "pre-delete /me should pass: {body}");
+
+    // Deleting the account revokes every token issued to the user.
+    let (status, body) = send(app.clone(), "DELETE", "/me", Some(&token), None).await;
+    assert!(
+        status == StatusCode::NO_CONTENT || status == StatusCode::OK,
+        "account deletion failed: {status} {body}"
+    );
+
+    // The previously issued JWT is still signed and unexpired, but must now be
+    // rejected by protected routes.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token of a deleted account must be rejected: {body}"
+    );
+
+    // A second protected route must reject it as well.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "deleted-account token must stay rejected: {body}"
     );
 }

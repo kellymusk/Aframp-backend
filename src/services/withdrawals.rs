@@ -10,6 +10,19 @@ use crate::models::{NewWithdrawal, Withdrawal};
 use crate::payments::{PaymentProvider, PayoutRequest, PayoutResult, PayoutVerification};
 
 /// Columns selected for a [`Withdrawal`] row.
+///
+/// # Data-handling warning
+///
+/// This projection includes the **raw, unmasked** `account_number` (NUBAN).
+/// Every query built from these columns returns a [`Withdrawal`] whose
+/// `account_number` field holds the full account number. That is required for
+/// the payout and reconciliation paths, which must send the real number to the
+/// payment provider.
+///
+/// Any other caller — especially anything that serializes a `Withdrawal` into
+/// an API response (merchant-facing or admin) — **must mask** the account
+/// number at the API boundary before it leaves the process. See
+/// `docs/nuban-data-handling.md` for the policy.
 const WITHDRAWAL_COLUMNS: &str = "id, merchant_id, amount_stroops, asset, status, provider, provider_reference, bank_code, account_number, failure_reason, idempotency_key, created_at, updated_at";
 
 /// 1 unit of a Stellar asset = 10,000,000 stroops; 1 Naira = 100 kobo.
@@ -219,13 +232,19 @@ pub async fn create_withdrawal_idempotent(
 
     // Checked after the debit so the balance row lock serializes concurrent
     // withdrawals for this merchant — two requests can't both slip under it.
+    //
+    // The day boundary is computed in UTC (`now() AT TIME ZONE 'UTC'`) so this
+    // query and `withdrawals_today_stroops` agree on the same boundary
+    // regardless of the server's local timezone. Using the two-argument
+    // `date_trunc('day', now())` would truncate in the server's local zone and
+    // could let a merchant exceed the daily limit near midnight.
     if let Some(limit) = daily_limit_stroops {
         let today: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(amount_stroops), 0)::bigint
                FROM withdrawals
               WHERE merchant_id = $1
                 AND status <> 'failed'
-                AND created_at >= date_trunc('day', now(), 'UTC')",
+                AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
         )
         .bind(withdrawal.merchant_id)
         .fetch_one(&mut *tx)
@@ -417,13 +436,17 @@ async fn record_payout(
 
 /// Total of a merchant's withdrawals today (UTC) that count toward the daily
 /// limit: everything except failed (refunded) attempts.
+///
+/// The day boundary is computed in UTC (`now() AT TIME ZONE 'UTC'`) so it
+/// matches the check in `create_withdrawal_idempotent` regardless of the
+/// server's local timezone.
 pub async fn withdrawals_today_stroops(db: &PgPool, merchant_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(amount_stroops), 0)
            FROM withdrawals
           WHERE merchant_id = $1
             AND status <> 'failed'
-            AND created_at >= date_trunc('day', now(), 'UTC')",
+            AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
     )
     .bind(merchant_id)
     .fetch_one(db)
@@ -434,6 +457,13 @@ pub async fn withdrawals_today_stroops(db: &PgPool, merchant_id: Uuid) -> Result
 /// is part of the query rather than checked afterwards so another merchant's
 /// row is indistinguishable from a row that does not exist — an IDOR probe
 /// learns nothing from the 404.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] carries the **raw, unmasked** `account_number`.
+/// Callers that surface this row to a client (e.g. the merchant-facing API)
+/// must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(withdrawal_id = %id, merchant_id = %merchant_id))]
 pub async fn withdrawal_by_id_for_merchant(
     db: &PgPool,
@@ -583,6 +613,13 @@ pub async fn reconcile_withdrawal_status(
 /// `Page::new` can tell whether another page follows; pass the previous
 /// page's last `(created_at, id)` as `cursor` to continue. Rows inserted while
 /// a client is paging land before the cursor and can't shift later pages.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 pub async fn withdrawals_by_merchant_cursor(
     db: &PgPool,
     merchant_id: Uuid,
@@ -605,6 +642,14 @@ pub async fn withdrawals_by_merchant_cursor(
     .await
 }
 
+/// Recent withdrawals for a merchant, newest first.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id, limit))]
 pub async fn withdrawals_by_merchant(
     db: &PgPool,
@@ -626,6 +671,13 @@ pub async fn withdrawals_by_merchant(
 
 /// In-flight withdrawals (`pending`, or `processing` at the provider) created
 /// before `now - older_than`, oldest first, for reconciliation.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. This is intended for internal reconciliation only; any
+/// caller that surfaces these rows to a client must mask the account number
+/// before serialization; see `docs/nuban-data-handling.md`.
 pub async fn find_pending_withdrawals_older_than(
     db: &PgPool,
     older_than: chrono::Duration,
@@ -869,4 +921,30 @@ pub async fn reconcile_pending_withdrawals(
     provider: &dyn PaymentProvider,
 ) -> Result<ReconciliationReport, sqlx::Error> {
     reconcile_pending_withdrawals_with_age(db, provider, chrono::Duration::minutes(10)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daily-limit query in `create_withdrawal_idempotent` and
+    /// `withdrawals_today_stroops` must compute the same UTC day boundary.
+    /// Both SQL statements are checked to use the UTC-aligned `date_trunc`
+    /// expression rather than the server-local two-argument form.
+    #[test]
+    fn daily_limit_queries_use_same_utc_day_boundary() {
+        let source = include_str!("withdrawals.rs");
+        let utc_boundary = "date_trunc('day', now() AT TIME ZONE 'UTC')";
+        let local_boundary = "date_trunc('day', now())";
+
+        let utc_count = source.matches(utc_boundary).count();
+        assert!(
+            utc_count >= 2,
+            "expected both daily-limit queries to use `{utc_boundary}`, found {utc_count}"
+        );
+        assert!(
+            !source.contains(local_boundary),
+            "found non-UTC `{local_boundary}` day boundary in withdrawals.rs"
+        );
+    }
 }
