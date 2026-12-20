@@ -218,10 +218,176 @@ pub async fn logout(
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]))
 }
 
+/// Rotates the session: exchanges a valid, unexpired session token for a
+/// fresh one (also reset as the session cookie), up to
+/// `jwt::MAX_SESSION_DAYS` after the original login; after that the user has
+/// to log in again.
+///
+/// The presented token is revoked (its `jti` is added to `revoked_tokens`)
+/// once the replacement has been issued, so a stolen copy of the original
+/// token stops working the moment the legitimate client refreshes.
+pub async fn refresh(
+    State(state): State<AppState>,
+    Session(claims): Session,
+) -> ApiResult<impl IntoResponse> {
+    let token = jwt::refresh(&state.jwt_secret, &claims).map_err(|err| match err {
+        jwt::RefreshError::Signing => internal(err),
+        _ => unauthorized(ErrorCode::InvalidCredentials, &err.to_string()),
+    })?;
+    // Revoke the original so a stolen copy cannot outlive the refresh.
+    jwt::revoke(&state.db, &claims).await.map_err(internal)?;
+    authenticated(
+        &state,
+        AuthResponse {
+            token,
+            user_id: claims.sub,
+            merchant_id: claims.merchant_id,
+        },
+    )
+}
+
+/// Changes the signed-in user's password. The current password must be
+/// re-proven even with a valid session, so a hijacked token alone can't lock
+/// the owner out. Every session issued before the change stops working; the
+/// caller gets a fresh session (body + cookie) so this device stays signed in.
+pub async fn change_password(
+    State(state): State<AppState>,
+    Session(claims): Session,
+    Json(req): Json<ChangePasswordRequest>,
+) -> ApiResult<impl IntoResponse> {
+    if req.new_password.len() > MAX_PASSWORD_LEN {
+        return Err(bad_request_field(
+            "new_password",
+            "must be at most 1024 characters",
+        ));
+    }
+    if let Err(errors) = validate_password(&req.new_password) {
+        let message = format!("password {}", errors.join(", "));
+        return Err(bad_request_field("new_password", &message));
+    }
+
+    users::change_password(
+        &state.db,
+        claims.sub,
+        &req.current_password,
+        &req.new_password,
+    )
+    .await
+    .map_err(|err| match err {
+        users::ChangePasswordError::WrongCurrentPassword => {
+            bad_request_field("current_password", "current password is incorrect")
+        }
+        users::ChangePasswordError::Hash | users::ChangePasswordError::Database(_) => internal(err),
+    })?;
+
+    let token = jwt::sign(
+        &state.jwt_secret,
+        claims.sub,
+        claims.merchant_id,
+        claims.is_admin,
+    )
+    .map_err(internal)?;
+    authenticated(
+        &state,
+        AuthResponse {
+            token,
+            user_id: claims.sub,
+            merchant_id: claims.merchant_id,
+        },
+    )
+}
+
+/// Sets the session cookie for browsers and echoes the token for API clients.
+fn authenticated(state: &AppState, body: AuthResponse) -> ApiResult<impl IntoResponse> {
+    let cookie = state.cookie.session(&body.token).map_err(internal)?;
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)))
+}
+
+fn login_rate_limited(retry_after_secs: i64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(ApiError {
+            error: "too many login attempts, please try again later".into(),
+            code: ErrorCode::TooManyRequests,
+            field: None,
+            retry_after_secs: Some(retry_after_secs.max(0) as u64),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct VerifyEmailQuery {
+    pub token: String,
+}
+
+/// `GET /verify-email?token=...` — consumes a signup verification token and
+/// marks the account's email as verified. No auth: the token itself is the
+/// proof and is single-use / time-limited.
+pub async fn verify_email(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<VerifyEmailQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if query.token.trim().is_empty() {
+        return Err(bad_request_field("token", "must not be empty"));
+    }
+    match crate::services::email_verification::verify_token(&state.db, &query.token).await {
+        Ok(true) => Ok(Json(serde_json::json!({ "email_verified": true }))),
+        Ok(false) => Err(crate::error::bad_request(
+            ErrorCode::InvalidParameters,
+            "invalid or expired email verification token",
+        )),
+        Err(err) => Err(internal(err)),
+    }
+}
+
+/// `POST /verify-email/resend` — issues a fresh verification link for the
+/// authenticated account, replacing any outstanding token.
+pub async fn resend_email_verification(
+    State(state): State<AppState>,
+    Session(claims): Session,
+) -> ApiResult<Json<serde_json::Value>> {
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| crate::error::not_found(ErrorCode::UserNotFound, "account not found"))?;
+
+    let token = crate::services::email_verification::issue_token(&state.db, claims.sub)
+        .await
+        .map_err(internal)?;
+    crate::services::email_verification::send_verification_email(&email, &token);
+
+    Ok(Json(serde_json::json!({ "sent": true })))
+}
+
+/// Stores the requesting address on an OTP challenge for audit. Best effort:
+/// failing to record it must not fail the signup or login.
+async fn record_challenge_ip(
+    state: &AppState,
+    challenge_id: uuid::Uuid,
+    ip: Option<std::net::IpAddr>,
+) {
+    let Some(ip) = ip else { return };
+    if let Err(err) = sqlx::query("UPDATE otp_challenges SET client_ip = $2::inet WHERE id = $1")
+        .bind(challenge_id)
+        .bind(ip.to_string())
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!(error = %err, "failed to record OTP challenge client ip");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::login_rate_limit;
+
+    // The HTTP-level `POST /auth/refresh` revocation check needs a database
+    // and the full router, so it lives with the other refresh tests in
+    // `tests/auth_flow.rs` (`refresh_revokes_original_token`).
 
     /// The IP rate-limit counter must be incremented uniformly for every
     /// `/login` attempt, regardless of whether the email exists. This test

@@ -1058,6 +1058,25 @@ async fn refresh_issues_a_working_token() {
     assert_eq!(status, StatusCode::OK, "refreshed token rejected: {me}");
 }
 
+/// #1479 / #1595: refreshing rotates the session, so the original token is
+/// revoked and stops working on `GET /me` while the new one keeps working.
+#[tokio::test]
+async fn refresh_revokes_original_token() {
+    let state = common::state().await;
+    let app = aframp::router(state);
+    let (original, _) = common::ensure_merchant(&app, "refresh_revokes").await;
+
+    let (status, body) = send(app.clone(), "POST", "/auth/refresh", Some(&original), None).await;
+    assert_eq!(status, StatusCode::OK, "refresh failed: {body}");
+    let refreshed = body["token"].as_str().unwrap().to_owned();
+
+    let (status, _) = send(app.clone(), "GET", "/me", Some(&original), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "original token must be revoked");
+
+    let (status, me) = send(app.clone(), "GET", "/me", Some(&refreshed), None).await;
+    assert_eq!(status, StatusCode::OK, "refreshed token rejected: {me}");
+}
+
 #[tokio::test]
 async fn refresh_after_logout_has_no_session_to_refresh() {
     let app = app().await;

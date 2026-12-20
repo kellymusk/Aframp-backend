@@ -195,11 +195,22 @@ pub fn security_headers_layer(
 
 /// CORS policy for browser clients. Auth travels as an HttpOnly cookie, so
 /// credentials are allowed and origins must be listed explicitly.
+///
+/// `Access-Control-Allow-Origin` echoes only an exact match from `origins`
+/// (never `*`), and `Access-Control-Allow-Credentials: true` is sent only
+/// when the request's `Origin` is one of them: a plain `allow_credentials(true)`
+/// would attach it to every response, including those for unlisted origins.
+/// See `docs/SECURITY.md` (CORS policy) and `tests/cors_preflight.rs`.
 pub fn cors_layer(origins: Vec<axum::http::HeaderValue>) -> tower_http::cors::CorsLayer {
     use axum::http::{header, Method};
+    let credential_origins = origins.clone();
     tower_http::cors::CorsLayer::new()
         .allow_origin(origins)
-        .allow_credentials(true)
+        .allow_credentials(tower_http::cors::AllowCredentials::predicate(
+            move |origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts| {
+                credential_origins.contains(origin)
+            },
+        ))
         .allow_methods([
             Method::GET,
             Method::POST,
