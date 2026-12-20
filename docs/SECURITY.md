@@ -46,3 +46,41 @@ fixed dummy hash before returning the generic `401 Unauthorized` response. This 
 response timing for "unknown email" and "wrong password" indistinguishable at the HTTP
 level, so timing measurements cannot be used to enumerate accounts. All failure modes return
 the same status and body.
+
+## OTP challenge retention
+
+Rows in `otp_challenges` can hold PII: the pending email, name, phone number
+and, for signups, the Argon2 hash of the password the user chose before
+verifying. They are kept only as long as they are useful:
+
+- A challenge that has been **consumed** or has **expired** becomes eligible
+  for deletion once it is **24 hours old** (`created_at`).
+- `services::otp::purge_stale_challenges` hard-deletes every eligible row.
+- The server runs that purge in a background task at startup and then
+  **every hour** (`spawn_otp_challenge_purge` in `src/main.rs`), logging the
+  number of rows removed (`purged stale otp_challenges rows`, field `purged`).
+  A failed purge is logged at `error` and retried on the next tick.
+
+So no terminal challenge outlives its 24-hour window by more than about an
+hour while the service is running. Challenges that are still live (not yet
+consumed and not yet expired) are never purged.
+## NUBAN / account number data-handling policy
+
+Withdrawal records store the full, raw NUBAN (account number) in the `withdrawals` table.
+This is required so that payout submission and reconciliation jobs can reference the exact
+destination account. Raw account numbers are therefore treated as sensitive data:
+
+- **Storage:** the raw account number is persisted only in the `withdrawals` table. It must
+  never be copied into logs, error messages, analytics events, or any other table.
+- **Internal access:** the raw value is exposed only to the payout provider integration and
+  the reconciliation paths that must submit or match a payout. Service-layer queries such as
+  `withdrawal_by_id_for_merchant` and `withdrawals_by_merchant_cursor` in
+  `src/services/withdrawals.rs` return the `Withdrawal` model and are internal-only; callers
+  must not serialize the raw field directly.
+- **API responses:** every merchant-facing and admin API response must mask the account
+  number. Masking is defined as `****` followed by the last four digits (for example
+  `****6789`). `src/api/withdrawals.rs` → `to_view()` applies this masking for merchant
+  responses, and admin rows (such as `AdminWithdrawalRow` in `src/api/admin.rs`) must apply
+  the same masking before the value leaves the process.
+- **Tests:** a test asserts that merchant-facing withdrawal endpoints never return a full
+  account number, so any regression that surfaces the raw value fails CI.

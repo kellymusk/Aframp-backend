@@ -22,6 +22,26 @@ pub enum WithdrawalStatus {
 }
 
 impl WithdrawalStatus {
+    /// Maps a payout provider's transfer status string (e.g. Paystack's
+    /// `success`, `failed`, `reversed`) to a [`WithdrawalStatus`].
+    ///
+    /// Only the known terminal values settle a withdrawal; anything else
+    /// (`otp`, `abandoned`, `pending`, a misspelling, ...) maps to
+    /// [`WithdrawalStatus::Processing`] so an unexpected value can never be
+    /// written to the `withdrawals.status` column verbatim.
+    pub fn from_provider_status(status: &str) -> Self {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "success" | "completed" => WithdrawalStatus::Completed,
+            "failed" | "reversed" => WithdrawalStatus::Failed,
+            _ => WithdrawalStatus::Processing,
+        }
+    }
+
+    /// Whether the status is final (no further transitions expected).
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, WithdrawalStatus::Completed | WithdrawalStatus::Failed)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             WithdrawalStatus::Pending => "pending",
@@ -117,6 +137,22 @@ mod tests {
 
         let json = serde_json::to_string(&WithdrawalStatus::Pending).unwrap();
         assert_eq!(json, r#""Pending""#);
+    }
+
+    #[test]
+    fn provider_status_maps_unexpected_values_to_processing() {
+        use WithdrawalStatus::*;
+        assert_eq!(WithdrawalStatus::from_provider_status("success"), Completed);
+        assert_eq!(WithdrawalStatus::from_provider_status("failed"), Failed);
+        assert_eq!(WithdrawalStatus::from_provider_status("reversed"), Failed);
+        assert_eq!(WithdrawalStatus::from_provider_status(" REVERSED "), Failed);
+        for unexpected in ["otp", "abandoned", "pending", "sucess", ""] {
+            assert_eq!(
+                WithdrawalStatus::from_provider_status(unexpected),
+                Processing,
+                "{unexpected:?}"
+            );
+        }
     }
 
     #[test]

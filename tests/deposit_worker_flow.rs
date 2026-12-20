@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use aframp::blockchain::stellar::{BlockchainListener, DetectedDeposit};
-use aframp::blockchain::worker::poll_once;
+use aframp::blockchain::worker::{poll_once, poll_once_with_confirmations};
 use aframp::services::{balances, payments, wallets};
 
 use common::{ensure_merchant, state};
@@ -393,5 +393,99 @@ async fn poll_once_does_not_advance_cursor_on_partial_failure() {
         read_cursor(&app_state.db, wallet.id).await,
         None,
         "cursor must not advance when any deposit in the page fails to record"
+    );
+}
+
+/// A transient wallet-lookup failure during `poll_once_with_confirmations` must
+/// not cause double-crediting: once the lookup recovers, re-polling the same
+/// page must not duplicate payments or balance credits.
+#[tokio::test]
+async fn poll_once_with_confirmations_recovers_from_transient_wallet_lookup_failure() {
+    let app_state = state().await;
+    let router = aframp::router(app_state.clone());
+    let (_, merchant_id) = ensure_merchant(&router, "deposit-lookup-fail").await;
+    let merchant_id: Uuid = merchant_id.parse().unwrap();
+    let wallet = wallets::create_wallet(
+        &app_state.db,
+        merchant_id,
+        "stellar",
+        &app_state.wallet_encryption_key,
+    )
+    .await
+    .unwrap();
+
+    let tx_hash = format!("lookup-fail-{}", Uuid::new_v4());
+    let listener = FakeListener {
+        deposits: vec![DetectedDeposit {
+            tx_hash: tx_hash.clone(),
+            destination: wallet.address.clone(),
+            amount_stroops: 30_000_000,
+            asset: "XLM".to_string(),
+            confirmations: 1,
+            memo: None,
+        }],
+    };
+
+    // Simulate a transient wallet-lookup failure by temporarily hiding the
+    // wallet row from the lookup query.
+    sqlx::query("UPDATE wallets SET address = $1 WHERE id = $2")
+        .bind(format!("GHIDDEN{}", Uuid::new_v4().simple()))
+        .bind(wallet.id)
+        .execute(&app_state.db)
+        .await
+        .expect("failed to hide wallet address");
+
+    poll_once_with_confirmations(&app_state.db, &listener, 1)
+        .await
+        .expect("poll_once_with_confirmations failed during lookup outage");
+
+    let recorded_during_outage: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM payments WHERE tx_hash = $1")
+            .bind(&tx_hash)
+            .fetch_one(&app_state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        recorded_during_outage, 0,
+        "no payment may be recorded while the wallet lookup fails"
+    );
+
+    // Restore the wallet so the lookup recovers.
+    sqlx::query("UPDATE wallets SET address = $1 WHERE id = $2")
+        .bind(&wallet.address)
+        .bind(wallet.id)
+        .execute(&app_state.db)
+        .await
+        .expect("failed to restore wallet address");
+
+    poll_once_with_confirmations(&app_state.db, &listener, 1)
+        .await
+        .expect("poll_once_with_confirmations failed after recovery");
+    // Re-poll the same page to ensure idempotency after recovery.
+    poll_once_with_confirmations(&app_state.db, &listener, 1)
+        .await
+        .expect("second poll_once_with_confirmations failed after recovery");
+
+    let payment_rows = payments::payments_by_merchant(&app_state.db, merchant_id, 50, None)
+        .await
+        .expect("failed to load payments");
+    assert_eq!(
+        payment_rows.len(),
+        1,
+        "the deposit must be recorded exactly once after the lookup recovers"
+    );
+    assert_eq!(payment_rows[0].tx_hash, tx_hash);
+    assert_eq!(payment_rows[0].amount_stroops, 30_000_000);
+
+    let balance_rows = balances::get_balances(&app_state.db, merchant_id)
+        .await
+        .expect("failed to load balances");
+    let xlm_balance = balance_rows
+        .iter()
+        .find(|b| b.asset == "XLM")
+        .expect("expected an XLM balance row");
+    assert_eq!(
+        xlm_balance.available, 30_000_000,
+        "the balance must be credited exactly once after the lookup recovers"
     );
 }

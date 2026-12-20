@@ -339,12 +339,7 @@ pub async fn refresh(
         .await
         .map_err(internal)?;
 
-    let token = jwt::refresh_at(
-        &state.jwt_secret,
-        &session.claims,
-        chrono::Utc::now(),
-    )
-    .map_err(internal)?;
+    let token = jwt::refresh(&state.jwt_secret, &session.claims).map_err(internal)?;
     authenticated(
         &state,
         AuthResponse {

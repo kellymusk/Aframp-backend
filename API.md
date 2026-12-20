@@ -852,6 +852,7 @@ All filters combine with each other and with pagination: keep sending the same `
     "status": "confirmed",
     "confirmations": 0,
     "payment_type": "deposit",
+    "payment_request_id": "26b6e670-a8b1-471d-ab0f-773a9a318a6a",
     "created_at": "2026-08-13T13:54:20.123456Z",
     "updated_at": "2026-08-13T13:54:20.987654Z"
   }
@@ -859,6 +860,8 @@ All filters combine with each other and with pagination: keep sending the same `
 ```
 
 `status` is one of `detected` → `verified` → `confirmed`, or `failed`. `tx_hash` is a real Stellar hash — link it to an explorer (`https://stellar.expert/explorer/testnet/tx/{tx_hash}`).
+
+`payment_request_id` is the UUID of the payment request this deposit fulfilled, or `null` when the deposit was not linked to a payment request (e.g. a payment sent without the request's memo, or a `sweep`). Use it to reconcile a transaction against the invoice that triggered it without a separate `GET /payment-requests` lookup.
 
 `payment_type` is `"deposit"` for a customer payment into the merchant's wallet, or `"sweep"` for an internal transfer that moves the balance to the platform's settlement wallet. Use this field to distinguish the two in reconciliation — sweeps reduce the custodial balance and are not customer revenue.
 

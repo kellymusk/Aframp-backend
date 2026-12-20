@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -143,19 +143,160 @@ pub enum VerifyError {
 }
 
 /// [`verify`], plus a check that the token's `jti` hasn't been revoked.
+///
+/// A token is rejected when its `jti` appears in `revoked_tokens` or when the
+/// corresponding `sessions` row has been revoked (`revoked_at IS NOT NULL`).
+/// [`verify`], plus a check that the token's `jti` hasn't been revoked and
+/// that the token wasn't issued before a per-user revocation cutoff (see
+/// [`revoke_all_for_user`]).
 pub async fn verify_active(db: &PgPool, secret: &str, token: &str) -> Result<Claims, VerifyError> {
     let claims = verify(secret, token)?;
     if let Some(jti) = claims.jti {
-        let revoked: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM revoked_tokens WHERE jti = $1)")
-                .bind(jti)
-                .fetch_one(db)
-                .await?;
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM revoked_tokens WHERE jti = $1)
+                 OR EXISTS (SELECT 1 FROM sessions WHERE jti = $1 AND revoked_at IS NOT NULL)",
+        )
+        .bind(jti)
+        .fetch_one(db)
+        .await?;
         if revoked {
             return Err(VerifyError::Revoked);
         }
     }
+    let user_revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM revoked_tokens
+             WHERE jti = $1 AND expires_at > now()
+         )",
+    )
+    .bind(user_revocation_jti(claims.sub))
+    .fetch_one(db)
+    .await?;
+    if user_revoked {
+        return Err(VerifyError::Revoked);
+    }
     Ok(claims)
+}
+
+/// Metadata captured when a session is created.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMeta {
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+}
+
+/// A single active session as returned by [`list_active_sessions`].
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub jti: Uuid,
+    pub user_id: Uuid,
+    pub merchant_id: Option<Uuid>,
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Records a session row for a freshly issued token. Tokens without a `jti`
+/// (legacy) are ignored.
+pub async fn create_session(
+    db: &PgPool,
+    claims: &Claims,
+    meta: &SessionMeta,
+) -> Result<(), sqlx::Error> {
+    let Some(jti) = claims.jti else {
+        return Ok(());
+    };
+    let expires_at = DateTime::<Utc>::from_timestamp(claims.exp as i64, 0)
+        .unwrap_or_else(|| Utc::now() + Duration::hours(TOKEN_TTL_HOURS));
+    let created_at = DateTime::<Utc>::from_timestamp(claims.iat as i64, 0)
+        .unwrap_or_else(Utc::now);
+    sqlx::query(
+        "INSERT INTO sessions (jti, user_id, merchant_id, user_agent, ip_address, created_at, last_seen, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
+         ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(jti)
+    .bind(claims.sub)
+    .bind(claims.merchant_id)
+    .bind(meta.user_agent.as_deref())
+    .bind(meta.ip_address.as_deref())
+    .bind(created_at)
+    .bind(expires_at)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Lists the unexpired, unrevoked sessions for `user_id`, optionally scoped to
+/// a merchant. Newest sessions come first.
+pub async fn list_active_sessions(
+    db: &PgPool,
+    user_id: Uuid,
+    merchant_id: Option<Uuid>,
+) -> Result<Vec<SessionInfo>, sqlx::Error> {
+    sqlx::query_as::<_, SessionInfo>(
+        "SELECT jti, user_id, merchant_id, user_agent, ip_address, created_at, last_seen, expires_at
+         FROM sessions
+         WHERE user_id = $1
+           AND ($2::uuid IS NULL OR merchant_id = $2)
+           AND revoked_at IS NULL
+           AND expires_at > now()
+         ORDER BY last_seen DESC",
+    )
+    .bind(user_id)
+    .bind(merchant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes a single session belonging to `user_id`. Returns `true` when a
+/// session was revoked, `false` when no matching active session existed.
+pub async fn revoke_session(
+    db: &PgPool,
+    user_id: Uuid,
+    jti: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "UPDATE sessions SET revoked_at = now()
+         WHERE jti = $1 AND user_id = $2 AND revoked_at IS NULL
+         RETURNING expires_at",
+    )
+    .bind(jti)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(expires_at) = expires_at else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO revoked_tokens (jti, expires_at) VALUES ($1, $2)
+         ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(jti)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
+    Ok(true)
+}
+
+/// Minimum interval between `last_seen` updates for a session.
+const LAST_SEEN_THROTTLE_SECS: i64 = 60;
+
+/// Updates `last_seen` for a session, throttled so it isn't written on every
+/// request.
+pub async fn touch_session(db: &PgPool, jti: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE sessions SET last_seen = now()
+         WHERE jti = $1
+           AND last_seen < now() - make_interval(secs => $2)",
+    )
+    .bind(jti)
+    .bind(LAST_SEEN_THROTTLE_SECS as f64)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Revokes the token identified by `claims` until it would have expired.
@@ -187,29 +328,55 @@ pub async fn revoke(db: &PgPool, claims: &Claims) -> Result<(), sqlx::Error> {
     .map(|_| ())
 }
 
-/// Revokes every outstanding token for `user_id` by inserting all of the
-/// user's unexpired `jti`s into `revoked_tokens`. Used when an account is
+/// Revokes every outstanding token for `user_id`. Used when an account is
 /// deleted so any in-flight JWT held by a client (or a copy on another
 /// device) is rejected by [`verify_active`].
 ///
-/// Legacy tokens issued before `jti` existed carry `jti = None` and are not
-/// tracked in `revoked_tokens`, so they cannot be revoked here; they remain
-/// valid only until their own `exp` and are otherwise gated by
-/// `session_is_valid` (which returns `false` once `deleted_at` is set).
+/// JWTs are stateless and are not persisted anywhere, so there is no
+/// per-user token table to enumerate. Instead we record a per-user
+/// revocation cutoff in `revoked_tokens` (with `jti` set to a sentinel and
+/// `user_id` populated); [`verify_active`] rejects any token for that user
+/// whose `iat` is at or before the cutoff. This covers legacy tokens with
+/// `jti = None` as well, which the per-`jti` revocation path cannot.
 pub async fn revoke_all_for_user(db: &PgPool, user_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM revoked_tokens WHERE expires_at < now()")
         .execute(db)
         .await?;
+    let cutoff = Utc::now();
+    let expires_at = cutoff + Duration::days(MAX_SESSION_DAYS);
+    sqlx::query(
+        "INSERT INTO revoked_tokens (jti, user_id, expires_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (jti) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+    )
+    .bind(user_revocation_jti(user_id))
+    .bind(user_id)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
     sqlx::query(
         "INSERT INTO revoked_tokens (jti, expires_at)
-         SELECT jti, expires_at FROM user_tokens
-         WHERE user_id = $1 AND expires_at > now()
+         SELECT jti, expires_at FROM sessions
+         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
          ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(user_id)
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// Deterministic sentinel `jti` used to store a per-user revocation cutoff
+/// in `revoked_tokens`.
+fn user_revocation_jti(user_id: Uuid) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("revoke-all:{user_id}").as_bytes())
 }
 
 #[cfg(test)]

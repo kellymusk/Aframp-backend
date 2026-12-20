@@ -3,6 +3,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::error::{forbidden, internal, ApiResult, ErrorCode};
+use crate::models::status::WithdrawalStatus;
 use crate::otp::termii::TermiiWebhookEvent;
 use crate::payments::paystack::{PaystackWebhookEvent, TransferWebhookOutcome};
 use crate::AppState;
@@ -138,9 +139,9 @@ pub async fn paystack(
     match serde_json::from_value::<PaystackWebhookEvent>(payload.clone()) {
         Ok(event) => {
             let status = match event.outcome() {
-                Some(TransferWebhookOutcome::Success) => "completed",
-                Some(TransferWebhookOutcome::Failed) => "failed",
-                Some(TransferWebhookOutcome::Reversed) => "failed",
+                Some(TransferWebhookOutcome::Success) => WithdrawalStatus::Completed,
+                Some(TransferWebhookOutcome::Failed) => WithdrawalStatus::Failed,
+                Some(TransferWebhookOutcome::Reversed) => WithdrawalStatus::Failed,
                 None => return Ok(StatusCode::NO_CONTENT),
             };
             let data = &event.data;
@@ -148,7 +149,7 @@ pub async fn paystack(
                 tracing::warn!(event = %event.event, "paystack webhook: transfer event without a reference");
                 return Ok(StatusCode::NO_CONTENT);
             }
-            let failure_reason = (status == "failed")
+            let failure_reason = (status == WithdrawalStatus::Failed)
                 .then(|| data.reason.clone().unwrap_or_else(|| event.event.clone()));
             let external_id = data.id.as_ref().map(|id| match id {
                 serde_json::Value::String(s) => s.clone(),

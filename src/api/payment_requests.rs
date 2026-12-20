@@ -290,6 +290,16 @@ pub async fn list(
         }
         other => other,
     };
+    let description = match params.description.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(d) if d.chars().count() > MAX_DESCRIPTION_FILTER_LEN => {
+            return Err(bad_request_field(
+                "description",
+                "must be at most 255 characters",
+            ))
+        }
+        Some(d) => Some(d),
+    };
     // Asking for cancelled requests implies including them.
     let include_cancelled =
         params.include_cancelled.unwrap_or(false) || status == Some("cancelled");
@@ -308,6 +318,7 @@ pub async fn list(
         cursor,
         include_cancelled,
         status,
+        description,
     )
     .await
     .map_err(internal)?;
@@ -443,7 +454,13 @@ pub struct ListParams {
     pub include_cancelled: Option<bool>,
     /// Only requests whose reported status is this one.
     pub status: Option<String>,
+    /// Only requests whose description starts with this text
+    /// (case-insensitive), e.g. an order number.
+    pub description: Option<String>,
 }
+
+/// Longest accepted `GET /payment-requests?description=` search term.
+const MAX_DESCRIPTION_FILTER_LEN: usize = 255;
 
 /// Values accepted by `GET /payment-requests?status=`.
 const LIST_STATUSES: [&str; 5] = ["pending", "paid", "partial", "expired", "cancelled"];
