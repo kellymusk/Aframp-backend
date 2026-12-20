@@ -6,9 +6,9 @@ use crate::auth::password;
 use crate::models::{Merchant, Session, User, UserProfile};
 
 /// Number of consecutive failed login attempts before an account is locked.
-const MAX_FAILED_ATTEMPTS: i32 = 10;
+pub const MAX_FAILED_ATTEMPTS: i32 = 10;
 /// How long (minutes) an account stays locked after hitting the threshold.
-const LOCKOUT_DURATION_MINS: i64 = 30;
+pub const LOCKOUT_DURATION_MINS: i64 = 30;
 
 /// Column list shared by all SELECT queries on the users table — keeps the
 /// new lockout columns in sync across every call site.
@@ -98,6 +98,32 @@ pub(crate) fn unique_violation_field(err: &sqlx::Error) -> Option<&str> {
     }
 }
 
+/// Lockout check done before the password is verified, free of the database so
+/// it can be fuzzed (`fuzz/fuzz_targets/fuzz_login.rs`).
+///
+/// `Err(until)`: the account is locked until `until`. `Ok(count)`: it is not,
+/// and `count` is the number of failures to count from: the stored counter, or
+/// 0 once a previous lock has expired so the merchant gets a fresh window.
+pub fn lockout_check<T: PartialOrd>(
+    failed_login_count: i32,
+    locked_until: Option<T>,
+    now: T,
+) -> Result<i32, T> {
+    match locked_until {
+        Some(until) if now < until => Err(until),
+        Some(_) => Ok(0),
+        None => Ok(failed_login_count),
+    }
+}
+
+/// Counter after one more wrong password, and whether that locks the account
+/// (the counter has reached [`MAX_FAILED_ATTEMPTS`]). Saturates rather than
+/// overflowing on a corrupt counter.
+pub fn record_failure(failed_login_count: i32) -> (i32, bool) {
+    let new_count = failed_login_count.saturating_add(1);
+    (new_count, new_count >= MAX_FAILED_ATTEMPTS)
+}
+
 /// Authenticate a user by email + password.
 ///
 /// On success: resets `failed_login_count` to 0.
@@ -138,21 +164,17 @@ pub async fn login(
     // is still active we bail out; if it has expired we fall through and treat
     // this as a fresh attempt window (the counter is reset below before any
     // increment), so a single typo after expiry does not immediately re-lock.
-    let mut failed_login_count = user.failed_login_count;
-    if let Some(locked_until) = user.locked_until {
-        if Utc::now() < locked_until {
-            return Err(UserError::AccountLocked {
-                until: locked_until,
-            });
-        }
-        // Lock has expired — start a fresh attempt window.
-        failed_login_count = 0;
-    }
+    // A lock that has expired starts a fresh attempt window (count 0).
+    let failed_login_count =
+        match lockout_check(user.failed_login_count, user.locked_until, Utc::now()) {
+            Ok(count) => count,
+            Err(until) => return Err(UserError::AccountLocked { until }),
+        };
 
     if !password::verify(password_raw, &user.password_hash) {
         // Increment failure counter; lock if threshold reached.
-        let new_count = failed_login_count + 1;
-        if new_count >= MAX_FAILED_ATTEMPTS {
+        let (new_count, lock) = record_failure(failed_login_count);
+        if lock {
             let locked_until = Utc::now() + chrono::Duration::minutes(LOCKOUT_DURATION_MINS);
             sqlx::query(
                 "UPDATE users

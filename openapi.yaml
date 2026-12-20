@@ -1735,7 +1735,16 @@ paths:
     post:
       tags: [Webhooks]
       summary: Register a URL for this merchant's outbound events
-      description: Events (`payment.confirmed`) are signed with `X-Aframp-Signature`.
+      description: |
+        Events (`payment.confirmed`) are signed with `X-Aframp-Signature`.
+
+        **Retry policy.** A delivery that does not get a `2xx` is attempted up
+        to 5 times in total (the first delivery plus 4 retries). The wait before
+        each retry doubles, starting at 1s (1s, 2s, 4s, 8s), is capped at 60s
+        before jitter, and is then scaled by a random factor between 0.75 and
+        1.25 (±25%), drawn separately for each wait, so deliveries that failed
+        together do not retry together. Worst case from first attempt to final
+        failure is about 18.75s plus per-request timeouts.
       requestBody:
         required: true
         content:

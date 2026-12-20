@@ -21,14 +21,24 @@ pub fn client_ip(
     if !trust_proxy_headers {
         return peer;
     }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
+    rightmost_forwarded(
+        headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    )
+    .or(peer)
+}
+
+/// The rightmost parseable address across the `X-Forwarded-For` header
+/// values, which is the rate-limit key's only attacker-influenced input.
+/// Split out so it can be fuzzed without building a `HeaderMap`.
+pub fn rightmost_forwarded<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<IpAddr> {
+    values
+        .into_iter()
         .flat_map(|value| value.split(','))
         .filter_map(|entry| entry.trim().parse::<IpAddr>().ok())
-        .next_back()
-        .or(peer)
+        .last()
 }
 
 #[cfg(test)]

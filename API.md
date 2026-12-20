@@ -1273,4 +1273,13 @@ Responses carry an `ETag`. Send it back as `If-None-Match`; if the page is uncha
 
 ## Webhook delivery timing
 
-Merchant webhooks are retried up to 5 attempts with exponential backoff (1s, 2s, 4s, 8s). Worst-case time from first attempt to final failure is ~15 seconds plus per-request timeouts. Receivers should respond `2xx` quickly and process asynchronously. See `docs/proposals/1447-persistent-webhook-retry-queue.md`.
+Merchant webhooks are attempted up to 5 times, with exponential backoff and jitter between attempts. Receivers should respond `2xx` quickly and process asynchronously.
+
+| Setting | Value |
+|---|---|
+| Max attempts | 5 (the first delivery plus 4 retries) |
+| Base wait before the first retry | 1s, doubling: 1s, 2s, 4s, 8s |
+| Jitter | each wait is scaled by a random factor between 0.75 and 1.25 (±25%), drawn separately for every wait |
+| Max wait | 60s before jitter, so no single wait exceeds 75s whatever the attempt count |
+
+Jitter exists so that deliveries which failed together (for example during an outage of your endpoint) do not all retry at the same instant once it recovers. With the defaults the waits are therefore 0.75–1.25s, 1.5–2.5s, 3–5s and 6–10s. Worst-case time from the first attempt to the final failure is ~18.75 seconds plus per-request timeouts, up from ~15 before jitter. See `docs/proposals/1447-persistent-webhook-retry-queue.md`.
