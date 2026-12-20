@@ -19,6 +19,9 @@ pub struct Payment {
     pub confirmations: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Set when the deposit is confirmed (moved from `verified` to
+    /// `confirmed`). Not changed by later status or flag updates.
+    pub confirmed_at: Option<DateTime<Utc>>,
     /// Set when the deposit tripped an anomaly threshold; see
     /// `blockchain::worker::DepositAnomalyThresholds`.
     pub flagged: bool,
@@ -26,7 +29,7 @@ pub struct Payment {
 
 impl Payment {
     /// Header row for the CSV export of transaction history.
-    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at";
+    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at,confirmed_at";
 
     /// Render this payment as a single CSV record (no trailing newline).
     ///
@@ -46,6 +49,9 @@ impl Payment {
             self.confirmations.to_string(),
             self.created_at.to_rfc3339(),
             self.updated_at.to_rfc3339(),
+            self.confirmed_at
+                .map(|ts| ts.to_rfc3339())
+                .unwrap_or_default(),
         ];
         fields.join(",")
     }

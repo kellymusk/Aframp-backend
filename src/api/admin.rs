@@ -131,9 +131,12 @@ pub async fn withdrawals(
         ),
         None => None,
     };
-    let page = admin::withdrawals(&state.db, params.admin_limit(), cursor)
+    let mut page = admin::withdrawals(&state.db, params.admin_limit(), cursor)
         .await
         .map_err(internal)?;
+    for row in &mut page.items {
+        row.account_number = crate::api::withdrawals::mask_account_number(&row.account_number);
+    }
     Ok(Json(page))
 }
 

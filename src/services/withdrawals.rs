@@ -10,6 +10,19 @@ use crate::models::{NewWithdrawal, Withdrawal};
 use crate::payments::{PaymentProvider, PayoutRequest, PayoutResult, PayoutVerification};
 
 /// Columns selected for a [`Withdrawal`] row.
+///
+/// # Data-handling warning
+///
+/// This projection includes the **raw, unmasked** `account_number` (NUBAN).
+/// Every query built from these columns returns a [`Withdrawal`] whose
+/// `account_number` field holds the full account number. That is required for
+/// the payout and reconciliation paths, which must send the real number to the
+/// payment provider.
+///
+/// Any other caller — especially anything that serializes a `Withdrawal` into
+/// an API response (merchant-facing or admin) — **must mask** the account
+/// number at the API boundary before it leaves the process. See
+/// `docs/nuban-data-handling.md` for the policy.
 const WITHDRAWAL_COLUMNS: &str = "id, merchant_id, amount_stroops, asset, status, provider, provider_reference, bank_code, account_number, failure_reason, idempotency_key, created_at, updated_at";
 
 /// 1 unit of a Stellar asset = 10,000,000 stroops; 1 Naira = 100 kobo.
@@ -444,6 +457,13 @@ pub async fn withdrawals_today_stroops(db: &PgPool, merchant_id: Uuid) -> Result
 /// is part of the query rather than checked afterwards so another merchant's
 /// row is indistinguishable from a row that does not exist — an IDOR probe
 /// learns nothing from the 404.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] carries the **raw, unmasked** `account_number`.
+/// Callers that surface this row to a client (e.g. the merchant-facing API)
+/// must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(withdrawal_id = %id, merchant_id = %merchant_id))]
 pub async fn withdrawal_by_id_for_merchant(
     db: &PgPool,
@@ -593,6 +613,13 @@ pub async fn reconcile_withdrawal_status(
 /// `Page::new` can tell whether another page follows; pass the previous
 /// page's last `(created_at, id)` as `cursor` to continue. Rows inserted while
 /// a client is paging land before the cursor and can't shift later pages.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 pub async fn withdrawals_by_merchant_cursor(
     db: &PgPool,
     merchant_id: Uuid,
@@ -615,6 +642,14 @@ pub async fn withdrawals_by_merchant_cursor(
     .await
 }
 
+/// Recent withdrawals for a merchant, newest first.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id, limit))]
 pub async fn withdrawals_by_merchant(
     db: &PgPool,
@@ -636,6 +671,13 @@ pub async fn withdrawals_by_merchant(
 
 /// In-flight withdrawals (`pending`, or `processing` at the provider) created
 /// before `now - older_than`, oldest first, for reconciliation.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. This is intended for internal reconciliation only; any
+/// caller that surfaces these rows to a client must mask the account number
+/// before serialization; see `docs/nuban-data-handling.md`.
 pub async fn find_pending_withdrawals_older_than(
     db: &PgPool,
     older_than: chrono::Duration,
