@@ -72,6 +72,10 @@ pub struct AppState {
     pub cngn_issuer: Option<std::sync::Arc<String>>,
     /// Take the client IP from `X-Forwarded-For` (see [`client_ip::client_ip`]).
     pub trust_proxy_headers: bool,
+    /// How many reverse proxies we run in front of the app
+    /// (`TRUSTED_PROXY_COUNT`); only that many rightmost `X-Forwarded-For`
+    /// entries are believed. Ignored unless `trust_proxy_headers` is set.
+    pub trusted_proxy_count: usize,
     /// Let merchants register webhook URLs on localhost/private networks
     /// (`WEBHOOK_ALLOW_PRIVATE_TARGETS`; for tests and local development only).
     pub webhook_allow_private_targets: bool,
@@ -150,6 +154,7 @@ pub async fn build_state(config: &AppConfig) -> Result<AppState, Box<dyn std::er
         daily_withdrawal_limit_stroops: config.daily_withdrawal_limit_stroops,
         cngn_issuer: config.cngn_issuer_address.clone().map(std::sync::Arc::new),
         trust_proxy_headers: config.trust_proxy_headers,
+        trusted_proxy_count: config.trusted_proxy_count,
         webhook_allow_private_targets: config.webhook_allow_private_targets,
         stellar_horizon_url: std::sync::Arc::new(config.stellar_horizon_url.clone()),
         is_production: config.is_production(),
@@ -349,6 +354,10 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/admin", axum::routing::get(api::admin::dashboard))
         .route("/admin/overview", axum::routing::get(api::admin::overview))
         .route(
+            "/admin/audit-log",
+            axum::routing::get(api::admin::audit_log),
+        )
+        .route(
             "/admin/merchants",
             axum::routing::get(api::admin::merchants),
         )
@@ -423,6 +432,7 @@ mod cors_tests {
             daily_withdrawal_limit_stroops: None,
             cngn_issuer: None,
             trust_proxy_headers: false,
+            trusted_proxy_count: 1,
             webhook_allow_private_targets: false,
             stellar_horizon_url: std::sync::Arc::new("http://127.0.0.1:9".to_string()),
             is_production: false,

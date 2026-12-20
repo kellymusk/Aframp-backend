@@ -31,6 +31,7 @@ pub enum ErrorCode {
     TooManyRequests,
     PayloadTooLarge,
     AccountLocked,
+    ApiKeyLimitReached,
     InternalError,
 }
 
@@ -67,6 +68,7 @@ impl ErrorCode {
             ErrorCode::TooManyRequests => "TOO_MANY_REQUESTS",
             ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             ErrorCode::AccountLocked => "ACCOUNT_LOCKED",
+            ErrorCode::ApiKeyLimitReached => "API_KEY_LIMIT_REACHED",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -448,6 +450,7 @@ mod tests {
             ErrorCode::OtpLocked,
             ErrorCode::TooManyRequests,
             ErrorCode::AccountLocked,
+            ErrorCode::ApiKeyLimitReached,
             ErrorCode::InternalError,
         ];
         for code in codes {

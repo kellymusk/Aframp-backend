@@ -29,7 +29,12 @@ pub async fn signup(
     extensions: Extensions,
     Json(req): Json<SignupRequest>,
 ) -> ApiResult<Json<OtpChallengeResponse>> {
-    let ip = client_ip(&headers, &extensions, state.trust_proxy_headers);
+    let ip = client_ip(
+        &headers,
+        &extensions,
+        state.trust_proxy_headers,
+        state.trusted_proxy_count,
+    );
     if !is_valid_email(&req.email) {
         return Err(bad_request_field("email", "must be a valid email address"));
     }
@@ -87,7 +92,12 @@ pub async fn login(
     extensions: Extensions,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    let ip = client_ip(&headers, &extensions, state.trust_proxy_headers);
+    let ip = client_ip(
+        &headers,
+        &extensions,
+        state.trust_proxy_headers,
+        state.trusted_proxy_count,
+    );
     if let Some(ip) = ip {
         let key = login_rate_limit::ip_key(ip);
         if let Some(retry_after) =
@@ -115,6 +125,14 @@ pub async fn login(
         Ok(found) => found,
         Err(err) => {
             tracing::info!(event = "login_failed", client_ip = ?ip, reason = %err, "login failed");
+            // Best effort, like the admin access audit: a failed audit write
+            // must not change what the caller is told.
+            if let Err(audit_err) =
+                crate::services::admin_audit::record_failed_login(&state.db, &req.email, ip, &err)
+                    .await
+            {
+                tracing::warn!(error = %audit_err, "failed to write failed_login audit row");
+            }
             return Err(err.into());
         }
     };
@@ -159,7 +177,12 @@ pub async fn verify_otp(
     extensions: Extensions,
     Json(req): Json<VerifyOtpRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    let ip = client_ip(&headers, &extensions, state.trust_proxy_headers);
+    let ip = client_ip(
+        &headers,
+        &extensions,
+        state.trust_proxy_headers,
+        state.trusted_proxy_count,
+    );
     let outcome = match otp::verify(
         &state.db,
         state.otp_hmac_secret.as_str(),

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::auth::extractor::AdminUser;
 use crate::error::{bad_request, internal, not_found, ApiResult, ErrorCode};
 use crate::models::{
-    AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
+    AdminAuditLogRow, AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
     AdminWalletRow, AdminWithdrawalRow, ListParams, Merchant,
 };
 use crate::pagination::{Cursor, Page};
@@ -30,6 +30,41 @@ pub struct AdminUserListParams {
     pub list: ListParams,
     /// Search term: email prefix or exact phone number.
     pub q: Option<String>,
+}
+
+/// Query parameters for `GET /admin/audit-log`: the standard cursor
+/// pagination plus an optional exact `action` filter such as `failed_login`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct AuditLogParams {
+    #[serde(flatten)]
+    pub list: ListParams,
+    pub action: Option<String>,
+}
+
+/// `GET /admin/audit-log` — admin requests and failed logins (#1267, #1608),
+/// newest first. Rows carry client IPs, so it needs the personal-data role.
+pub async fn audit_log(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Query(params): Query<AuditLogParams>,
+) -> ApiResult<Json<Page<AdminAuditLogRow>>> {
+    admin.require_pii()?;
+    let cursor = match params.list.cursor.as_deref() {
+        Some(raw) => Some(
+            Cursor::decode(raw)
+                .ok_or_else(|| bad_request(ErrorCode::InvalidParameters, "invalid cursor"))?,
+        ),
+        None => None,
+    };
+    let page = admin::audit_log(
+        &state.db,
+        params.list.admin_limit(),
+        cursor,
+        params.action.as_deref(),
+    )
+    .await
+    .map_err(internal)?;
+    Ok(Json(page))
 }
 
 pub async fn overview(

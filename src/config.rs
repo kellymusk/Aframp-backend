@@ -136,6 +136,11 @@ pub struct AppConfig {
     /// `TRUST_PROXY_HEADERS`: set when a reverse proxy you control sits in
     /// front of the app and appends `X-Forwarded-For`. Off by default.
     pub trust_proxy_headers: bool,
+    /// `TRUSTED_PROXY_COUNT`: how many proxies we control sit between the
+    /// client and the app (default 1). Only that many rightmost
+    /// `X-Forwarded-For` entries are trusted; the client's address is the
+    /// leftmost of them. Only read when `trust_proxy_headers` is set.
+    pub trusted_proxy_count: usize,
     /// `WEBHOOK_ALLOW_PRIVATE_TARGETS`: accept localhost/private webhook URLs.
     /// Never enable in production: it lets merchants aim the backend at
     /// internal services.
@@ -225,6 +230,16 @@ impl AppConfig {
         };
         if max_request_body_bytes == 0 {
             return Err("MAX_REQUEST_BODY_BYTES must be greater than 0".into());
+        }
+
+        let trusted_proxy_count = match std::env::var("TRUSTED_PROXY_COUNT") {
+            Err(_) => 1,
+            Ok(value) => value.trim().parse::<usize>().map_err(|_| {
+                format!("TRUSTED_PROXY_COUNT must be a positive integer, got `{value}`")
+            })?,
+        };
+        if trusted_proxy_count == 0 {
+            return Err("TRUSTED_PROXY_COUNT must be at least 1".into());
         }
 
         let daily_withdrawal_limit_stroops = match std::env::var("DAILY_WITHDRAWAL_LIMIT_STROOPS") {
@@ -325,6 +340,7 @@ impl AppConfig {
                 .map(SecretString::new),
             cngn_issuer_address,
             trust_proxy_headers: flag("TRUST_PROXY_HEADERS", false)?,
+            trusted_proxy_count,
             webhook_allow_private_targets: flag("WEBHOOK_ALLOW_PRIVATE_TARGETS", false)?,
             cookie: CookieConfig {
                 secure: cookie_secure,
@@ -693,6 +709,7 @@ mod tests {
                 termii_webhook_secret: Some(SecretString::new("termii-webhook-secret".to_string())),
                 cngn_issuer_address: None,
                 trust_proxy_headers: false,
+                trusted_proxy_count: 1,
                 webhook_allow_private_targets: false,
                 cors_allowed_origins: vec!["http://localhost:3001".to_string()],
                 cookie: CookieConfig {

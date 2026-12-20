@@ -189,10 +189,14 @@ is suppressed entirely, so plain-HTTP `localhost` is unaffected.
 Behind a reverse proxy the backend's socket peer is the proxy, so per-IP
 login limits and the IPs in the auth audit logs would all be the proxy's. Set
 `TRUST_PROXY_HEADERS=true` to take the client address from `X-Forwarded-For`
-instead. The backend uses only the header's rightmost entry, the one the proxy
-appended; earlier entries are whatever the client sent. Enable it only when the
-backend is reachable solely through that proxy: otherwise a client can set the
-header directly and choose its own address.
+instead. Set `TRUSTED_PROXY_COUNT` (default `1`) to the number of proxies you
+run in front of the backend. Each one appends the address it received the
+request from, so the backend takes the rightmost `TRUSTED_PROXY_COUNT` entries
+and uses the leftmost of those; everything further left is whatever the client
+sent and is ignored. If the header has fewer entries than that, the socket peer
+is used. Enable it only when the backend is reachable solely through those
+proxies: otherwise a client can set the header directly and choose its own
+address.
 
 On a VM there's no Worker cron; the process stays up on its own, so no
 keepalive is needed. Point an uptime monitor at `https://<host>/api/health`.
