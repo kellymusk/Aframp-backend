@@ -359,6 +359,13 @@ wallet secret seeds are never recorded on a span, even at `trace` level.
 > outgoing request headers — including the `Authorization: Bearer sk_live_…` header carrying the
 > Paystack secret key. Prefer a target-scoped filter such as `aframp=debug` in any environment
 > holding a live key.
+### Metrics
+
+`GET /metrics` exposes Prometheus metrics in the text format: deposit poll
+duration, deposits processed, withdrawal failures, OTP send failures and
+merchant webhook delivery outcomes. Restrict it to your internal scraper at the
+proxy. See [`docs/proposals/1584-metrics-endpoint.md`](docs/proposals/1584-metrics-endpoint.md).
+
 ### Request correlation
 
 Every response carries an `X-Request-ID` header — a UUID either generated for the request or echoed

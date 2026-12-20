@@ -408,3 +408,48 @@ async fn payment_request_list_filters_by_reported_status() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["field"], "status");
 }
+
+/// A deposit arriving after `expires_at` must not match the pending request,
+/// even if its stored status has not yet been flipped to `cancelled`.
+#[tokio::test]
+async fn payment_request_expired_is_not_matched_by_deposit() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, _) = ensure_merchant(&app, "pr_expired_deposit").await;
+    create_wallet(&app, &token).await;
+    let created = create_request(&app, &token).await;
+    let id: uuid::Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let memo = created["memo"].as_str().unwrap().to_string();
+    let wallet_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT wallet_id FROM payment_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+
+    // Expire the request without touching its stored status.
+    sqlx::query(
+        "UPDATE payment_requests SET expires_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let found = aframp::services::payment_requests::find_pending_by_wallet_and_memo(
+        &state.db, wallet_id, &memo, "XLM",
+    )
+    .await
+    .unwrap();
+    assert!(
+        found.is_none(),
+        "expired request must not be returned as pending: {found:?}"
+    );
+
+    let status: String = sqlx::query_scalar("SELECT status FROM payment_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending", "stored status should remain untouched");
+}

@@ -100,7 +100,13 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || (a == 198 && (18..20).contains(&b))) // 198.18.0.0/15 benchmarking
         }
         IpAddr::V6(v6) => {
+            // Normalize IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible
+            // (`::a.b.c.d`) forms to their IPv4 representation so link-local
+            // metadata addresses like `::ffff:169.254.169.254` are blocked.
             if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
                 return is_public_ip(IpAddr::V4(v4));
             }
             let first = v6.segments()[0];
@@ -152,17 +158,50 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
+/// Maximum number of response body bytes read from a merchant webhook
+/// endpoint. A malicious endpoint could otherwise stream an arbitrarily large
+/// body (up to the request timeout), consuming memory proportional to the
+/// number of concurrent deliveries. Bodies larger than this are aborted.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 1_048_576;
+
+/// Error returned when a webhook response body exceeds
+/// [`MAX_RESPONSE_BODY_BYTES`].
+#[derive(Debug, thiserror::Error)]
+#[error("webhook response body exceeded the {MAX_RESPONSE_BODY_BYTES} byte limit")]
+pub struct ResponseBodyTooLarge;
+
+/// Reads a webhook response body, streaming chunks and aborting as soon as
+/// the accumulated size exceeds [`MAX_RESPONSE_BODY_BYTES`].
+pub async fn read_capped_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+            return Err(Box::new(ResponseBodyTooLarge));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// HTTP client for delivering merchant webhooks: public addresses only, and
 /// redirects are not followed (a redirect could point anywhere).
 ///
 /// Idle connections are not pooled (`pool_max_idle_per_host(0)`) so every
 /// delivery attempt performs a fresh DNS lookup through [`PublicOnlyResolver`]
 /// instead of reusing a socket resolved before a DNS-rebinding change.
+///
+/// Response bodies are capped at [`MAX_RESPONSE_BODY_BYTES`] (1 MiB): callers
+/// must consume the response through [`read_capped_body`], which streams
+/// chunks and aborts once the limit is exceeded, so a hostile endpoint cannot
+/// exhaust memory by streaming a huge body.
 pub fn delivery_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
+        .connection_verbose(false)
         .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
         .build()
         .expect("failed to build webhook HTTP client")
@@ -182,7 +221,9 @@ pub async fn register(
         return Err(RegisterWebhookError::InvalidUrl);
     }
     if !allow_private_targets {
-        // `host_str` keeps IPv6 brackets; strip them before parsing.
+        // `host_str` keeps IPv6 brackets; strip them before parsing. This
+        // covers both plain IPv4 literals (`169.254.169.254`) and IPv6
+        // literals including IPv4-mapped forms (`[::ffff:169.254.169.254]`).
         let host = parsed
             .host_str()
             .unwrap_or_default()
@@ -315,6 +356,73 @@ async fn all_for_merchant(
     .bind(merchant_id)
     .fetch_all(db)
     .await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn is_public_ip_blocks_metadata_ipv4_literal() {
+        let ip: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(!is_public_ip(ip));
+    }
+
+    #[test]
+    fn is_public_ip_blocks_ipv4_mapped_metadata_literal() {
+        let ip: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(!is_public_ip(ip));
+    }
+
+    #[test]
+    fn is_public_ip_blocks_ipv4_mapped_private_literals() {
+        for s in ["::ffff:10.0.0.5", "::ffff:127.0.0.1", "::ffff:192.168.1.1"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_public_ip(ip), "{s} should be non-public");
+        }
+    }
+
+    #[test]
+    fn is_public_ip_allows_public_addresses() {
+        for s in ["8.8.8.8", "1.1.1.1", "::ffff:8.8.8.8"] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_public_ip(ip), "{s} should be public");
+        }
+    }
+
+    #[test]
+    fn register_rejects_metadata_ipv4_literal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // No database is touched: validation must fail before any query.
+            let db = sqlx::PgPool::connect_lazy("postgres://localhost/none").unwrap();
+            let err = register(
+                &db,
+                Uuid::nil(),
+                "http://169.254.169.254/latest/meta-data/",
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, RegisterWebhookError::PrivateTarget));
+        });
+    }
+
+    #[test]
+    fn register_rejects_ipv4_mapped_metadata_literal() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = sqlx::PgPool::connect_lazy("postgres://localhost/none").unwrap();
+            let err = register(
+                &db,
+                Uuid::nil(),
+                "http://[::ffff:169.254.169.254]/latest/meta-data/",
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, RegisterWebhookError::PrivateTarget));
+        });
+    }
 }
 
 /// Hex HMAC-SHA256 of `body` keyed with `secret` — what receivers recompute
@@ -485,3 +593,70 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+mod response_cap_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    /// Spawns a minimal HTTP server that streams `total_bytes` of body data
+    /// and returns its address.
+    async fn spawn_streaming_server(total_bytes: usize) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_bytes}\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0;
+            while sent < total_bytes {
+                let n = chunk.len().min(total_bytes - sent);
+                if socket.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                sent += n;
+            }
+            let _ = socket.shutdown().await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn delivery_client_rejects_oversized_response_body() {
+        let addr = spawn_streaming_server(MAX_RESPONSE_BODY_BYTES + 512 * 1024).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_capped_body(response).await.unwrap_err();
+        assert!(err.downcast_ref::<ResponseBodyTooLarge>().is_some());
+    }
+
+    #[tokio::test]
+    async fn delivery_client_accepts_small_response_body() {
+        let addr = spawn_streaming_server(1024).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let body = read_capped_body(response).await.unwrap();
+        assert_eq!(body.len(), 1024);
+    }
+}
+
+/* … truncated 1265 chars — edit only what you need near the top … */

@@ -62,6 +62,9 @@ pub struct AdminWithdrawalRow {
     pub provider: Option<String>,
     pub provider_reference: Option<String>,
     pub bank_code: Option<String>,
+    /// Raw NUBAN account number (PII). This value is stored unmasked in the
+    /// database and must be masked (e.g. via `mask_account_number`) before
+    /// serialization in the admin API handler; never expose it raw in responses.
     pub account_number: Option<String>,
     pub failure_reason: Option<String>,
     pub created_at: DateTime<Utc>,

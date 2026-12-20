@@ -9,7 +9,9 @@
 //! cargo test --test wallet_crypto_tests
 //! ```
 
+use aframp::blockchain::wallet_crypto::{decrypt, encrypt, parse_key, reencrypt};
 use aframp::blockchain::wallet_crypto::{decrypt, encrypt, parse_key};
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -76,10 +78,11 @@ fn encrypt_then_decrypt_returns_original_plaintext() {
     let plaintext = "SCZANGKATMZM7A7IWGKZQZ3ZZHBK7BSL4G3MXXX"; // fake Stellar secret seed
 
     let ciphertext = encrypt(&key, plaintext).expect("encrypt must succeed");
-    let recovered = decrypt(&key, &ciphertext).expect("decrypt must succeed");
+    let recovered: Zeroizing<String> = decrypt(&key, &ciphertext).expect("decrypt must succeed");
 
     assert_eq!(
-        recovered, plaintext,
+        recovered.as_str(),
+        plaintext,
         "decrypted value must equal original plaintext"
     );
 }
@@ -88,9 +91,10 @@ fn encrypt_then_decrypt_returns_original_plaintext() {
 fn encrypt_empty_string_round_trips() {
     let key = test_key();
     let ciphertext = encrypt(&key, "").expect("encrypt of empty string must succeed");
-    let recovered = decrypt(&key, &ciphertext).expect("decrypt must succeed");
+    let recovered: Zeroizing<String> = decrypt(&key, &ciphertext).expect("decrypt must succeed");
     assert_eq!(
-        recovered, "",
+        recovered.as_str(),
+        "",
         "empty string must round-trip through encrypt/decrypt"
     );
 }
@@ -100,8 +104,8 @@ fn encrypt_unicode_plaintext_round_trips() {
     let key = test_key();
     let plaintext = "Héllo Wörld — Àframp 🌍";
     let ciphertext = encrypt(&key, plaintext).expect("encrypt must succeed");
-    let recovered = decrypt(&key, &ciphertext).expect("decrypt must succeed");
-    assert_eq!(recovered, plaintext);
+    let recovered: Zeroizing<String> = decrypt(&key, &ciphertext).expect("decrypt must succeed");
+    assert_eq!(recovered.as_str(), plaintext);
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +127,24 @@ fn two_encryptions_of_same_plaintext_produce_different_ciphertexts() {
 }
 
 // ---------------------------------------------------------------------------
+// Error messages must never leak ciphertext material
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encrypt_error_does_not_leak_plaintext() {
+    // A key that is not 32 bytes should be rejected without echoing the
+    // plaintext (a Stellar secret seed) in the error message.
+    let bad_key = [0u8; 16];
+    let plaintext = "SCZANGKATMZM7A7IWGKZQZ3ZZHBK7BSL4G3MXXX";
+
+    let err = encrypt(&bad_key, plaintext).expect_err("encrypt with short key must return Err");
+    assert!(
+        !err.contains(plaintext),
+        "encrypt error must not leak the plaintext: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Wrong-key rejection
 // ---------------------------------------------------------------------------
 
@@ -138,10 +160,14 @@ fn decrypt_with_wrong_key_returns_err() {
     let wrong_key = parse_key(wrong_key_hex).expect("wrong test key must be valid");
 
     let result = decrypt(&wrong_key, &ciphertext);
+    let err = result.expect_err("decrypt with a wrong key must return Err");
     assert!(
-        result.is_err(),
-        "decrypt with a wrong key must return Err, got Ok({:?})",
-        result.ok()
+        !err.contains(&ciphertext),
+        "decrypt error must not leak the ciphertext hex: {err}"
+    );
+    assert!(
+        !err.contains(&ciphertext[..24]),
+        "decrypt error must not leak the nonce hex: {err}"
     );
 }
 
@@ -153,9 +179,10 @@ fn decrypt_with_wrong_key_returns_err() {
 fn decrypt_of_empty_string_returns_err() {
     let key = test_key();
     // An empty hex string decodes to zero bytes — shorter than the 12-byte nonce.
+    let err = decrypt(&key, "").expect_err("decrypt of empty string must return Err");
     assert!(
-        decrypt(&key, "").is_err(),
-        "decrypt of empty string must return Err"
+        !err.contains("0000"),
+        "decrypt error must not leak ciphertext bytes: {err}"
     );
 }
 
@@ -164,9 +191,10 @@ fn decrypt_of_nonce_only_returns_err() {
     let key = test_key();
     // 12 zero bytes = 24 hex chars; nonce is present but there's no ciphertext or tag.
     let nonce_only = "000000000000000000000000";
+    let err = decrypt(&key, nonce_only).expect_err("decrypt of nonce-only ciphertext must return Err");
     assert!(
-        decrypt(&key, nonce_only).is_err(),
-        "decrypt of nonce-only ciphertext must return Err"
+        !err.contains(nonce_only),
+        "decrypt error must not leak the nonce hex: {err}"
     );
 }
 
@@ -181,17 +209,61 @@ fn decrypt_of_truncated_ciphertext_returns_err() {
     // removes all of the actual ciphertext and authentication tag.
     let truncated = &ciphertext_hex[..30];
 
+    let err = decrypt(&key, truncated).expect_err("decrypt of truncated ciphertext must return Err");
     assert!(
-        decrypt(&key, truncated).is_err(),
-        "decrypt of truncated ciphertext must return Err"
+        !err.contains(truncated),
+        "decrypt error must not leak the truncated ciphertext hex: {err}"
     );
 }
 
 #[test]
 fn decrypt_of_non_hex_returns_err() {
     let key = test_key();
+    let bad_input = "not-hex-at-all!!";
+    let err = decrypt(&key, bad_input).expect_err("decrypt of non-hex input must return Err");
     assert!(
-        decrypt(&key, "not-hex-at-all!!").is_err(),
-        "decrypt of non-hex input must return Err"
+        !err.contains(bad_input),
+        "decrypt error must not echo the raw input: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-vector regression and key rotation (`reencrypt`)
+// ---------------------------------------------------------------------------
+
+/// `"SSECRETSEED"` encrypted under `VALID_HEX_KEY` with the fixed nonce
+/// `0102030405060708090a0b0c`, laid out as nonce || ciphertext || GCM tag.
+/// Wallets stored before a key rotation look like this, so if the format ever
+/// changes this test fails instead of existing wallets becoming unreadable.
+const KNOWN_CIPHERTEXT: &str =
+    "0102030405060708090a0b0c56b91f96bed1a4d509e72798d856f93cabb7f8420f1b9d834bddcb";
+
+#[test]
+fn decrypt_known_good_ciphertext() {
+    assert_eq!(decrypt(&test_key(), KNOWN_CIPHERTEXT).unwrap(), "SSECRETSEED");
+}
+
+#[test]
+fn reencrypt_known_good_ciphertext_to_new_key() {
+    let old_key = test_key();
+    let new_key = [7u8; 32];
+
+    let rotated = reencrypt(&old_key, &new_key, KNOWN_CIPHERTEXT).unwrap();
+
+    assert_eq!(decrypt(&new_key, &rotated).unwrap(), "SSECRETSEED");
+    assert!(decrypt(&old_key, &rotated).is_err());
+}
+
+#[test]
+fn decrypt_known_good_ciphertext_with_wrong_key_fails() {
+    assert!(decrypt(&[7u8; 32], KNOWN_CIPHERTEXT).is_err());
+}
+
+#[test]
+fn nonce_is_unique_across_two_encryptions() {
+    let key = test_key();
+    let ct1 = encrypt(&key, "SSECRETSEED").unwrap();
+    let ct2 = encrypt(&key, "SSECRETSEED").unwrap();
+    // The first 12 bytes (24 hex chars) are the nonce.
+    assert_ne!(&ct1[..24], &ct2[..24]);
 }

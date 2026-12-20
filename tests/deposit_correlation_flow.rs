@@ -354,3 +354,113 @@ async fn deposit_with_no_memo_does_not_affect_payment_request() {
         "memo-less deposit should leave the payment request pending: {fetched}"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// #1509: transaction response includes payment_request_id when a payment
+// request was fulfilled by the deposit
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+async fn transaction_response_includes_payment_request_id_when_request_fulfilled() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id_str) = ensure_merchant(&app, "corr_tx_pr_id").await;
+    let merchant_id: Uuid = merchant_id_str.parse().unwrap();
+
+    let (status, wallet_json) = send(
+        app.clone(),
+        "POST",
+        "/wallet/create",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet create: {wallet_json}");
+    let wallet = wallets::wallet_by_merchant(&state.db, merchant_id, "stellar")
+        .await
+        .unwrap()
+        .expect("wallet should exist after create");
+
+    // Create a payment request.
+    let (status, pr_json) = send(
+        app.clone(),
+        "POST",
+        "/payment-requests",
+        Some(&token),
+        Some(json!({ "amount_stroops": 25_000_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create payment request: {pr_json}");
+    let pr_id = pr_json["id"].as_str().unwrap().to_string();
+    let memo = pr_json["memo"].as_str().unwrap().to_string();
+
+    // Simulate the fulfilling deposit.
+    let tx_hash = format!("tx_corr_pr_{}", Uuid::new_v4().simple());
+    simulate_deposit(
+        &state,
+        wallet.id,
+        merchant_id,
+        &wallet.address,
+        &tx_hash,
+        25_000_000,
+        Some(&memo),
+    )
+    .await;
+
+    // The payment request should now be "paid".
+    let (status, fetched) = send(
+        app.clone(),
+        "GET",
+        &format!("/payment-requests/{pr_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fetched["status"], "paid",
+        "exact-amount deposit with matching memo should mark request paid: {fetched}"
+    );
+
+    // Locate the transaction id via the transaction list endpoint.
+    let (status, list_json) = send(
+        app.clone(),
+        "GET",
+        "/transactions",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list transactions: {list_json}");
+
+    let items = list_json
+        .as_array()
+        .or_else(|| list_json["transactions"].as_array())
+        .or_else(|| list_json["items"].as_array())
+        .or_else(|| list_json["data"].as_array())
+        .expect("transactions response should contain an array of transactions");
+
+    let tx = items
+        .iter()
+        .find(|t| t["tx_hash"].as_str() == Some(tx_hash.as_str()))
+        .unwrap_or_else(|| panic!("transaction {tx_hash} not found in list: {list_json}"));
+    let tx_id = tx["id"]
+        .as_str()
+        .expect("transaction should have an id")
+        .to_string();
+
+    // Fetch the single transaction and assert payment_request_id is present.
+    let (status, tx_json) = send(
+        app.clone(),
+        "GET",
+        &format!("/transactions/{tx_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get transaction: {tx_json}");
+    assert_eq!(
+        tx_json["payment_request_id"].as_str(),
+        Some(pr_id.as_str()),
+        "transaction response should include payment_request_id matching the fulfilled request: {tx_json}"
+    );
+}

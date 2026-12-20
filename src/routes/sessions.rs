@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::AppError,
+    services::sessions as session_service,
     state::AppState,
 };
 
@@ -32,17 +33,7 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
-    let rows = sqlx::query_as::<_, SessionResponse>(
-        r#"
-        SELECT id, device, ip, created_at, last_seen
-        FROM sessions
-        WHERE merchant_id = $1 AND revoked_at IS NULL
-        ORDER BY last_seen DESC
-        "#,
-    )
-    .bind(auth.merchant_id)
-    .fetch_all(&state.db)
-    .await?;
+    let rows = session_service::list_active_sessions(&state.db, auth.merchant_id).await?;
 
     let sessions = rows
         .into_iter()
@@ -64,19 +55,9 @@ pub async fn revoke_session(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    let result = sqlx::query(
-        r#"
-        UPDATE sessions
-        SET revoked_at = NOW()
-        WHERE id = $1 AND merchant_id = $2 AND revoked_at IS NULL
-        "#,
-    )
-    .bind(id)
-    .bind(auth.merchant_id)
-    .execute(&state.db)
-    .await?;
+    let revoked = session_service::revoke_session(&state.db, auth.merchant_id, id).await?;
 
-    if result.rows_affected() == 0 {
+    if !revoked {
         return Err(AppError::NotFound);
     }
 

@@ -5,6 +5,7 @@ pub mod client_ip;
 mod config;
 mod error;
 mod etag;
+pub mod metrics;
 pub mod middleware;
 pub mod models;
 pub mod otp;
@@ -81,6 +82,9 @@ pub struct AppState {
     /// Drives security headers such as `Strict-Transport-Security`, which must
     /// only be emitted when the service is served over HTTPS.
     pub is_production: bool,
+    /// Deposit sizes above which the deposit worker flags a payment for
+    /// review (`MAX_SINGLE_DEPOSIT_STROOPS` / `MAX_HOURLY_DEPOSIT_STROOPS`).
+    pub deposit_anomaly_thresholds: blockchain::worker::DepositAnomalyThresholds,
 }
 
 impl AppState {
@@ -149,6 +153,10 @@ pub async fn build_state(config: &AppConfig) -> Result<AppState, Box<dyn std::er
         webhook_allow_private_targets: config.webhook_allow_private_targets,
         stellar_horizon_url: std::sync::Arc::new(config.stellar_horizon_url.clone()),
         is_production: config.is_production(),
+        deposit_anomaly_thresholds: blockchain::worker::DepositAnomalyThresholds {
+            max_single_stroops: config.max_single_deposit_stroops,
+            max_hourly_stroops: config.max_hourly_deposit_stroops,
+        },
     })
 }
 
@@ -219,6 +227,7 @@ pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/", axum::routing::get(|| async { "aframp" }))
         .route("/health", axum::routing::get(api::health::health))
+        .route("/metrics", axum::routing::get(metrics::handler))
         .route(
             "/health/detailed",
             axum::routing::get(api::health::detailed),
@@ -406,6 +415,7 @@ mod cors_tests {
             webhook_allow_private_targets: false,
             stellar_horizon_url: std::sync::Arc::new("http://127.0.0.1:9".to_string()),
             is_production: false,
+            deposit_anomaly_thresholds: blockchain::worker::DepositAnomalyThresholds::default(),
         }
     }
 

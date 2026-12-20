@@ -99,15 +99,19 @@ pub fn normalize_email(email: &str) -> String {
     format!("{}@{}", local.to_ascii_lowercase(), domain.to_ascii_lowercase())
 }
 
-/// Nigerian bank codes are a 3-digit string starting with a non-zero digit
-/// (e.g. "058", "011", "033"). Codes with a leading zero (e.g. "001",
-/// "000") are rejected: they are not real CBN codes and Paystack's resolve
-/// endpoint rejects them with a confusing provider error, so we fail cleanly
-/// at the API boundary instead.
+/// Nigerian bank codes are a 3-digit string (e.g. "058", "011", "033").
+///
+/// Paystack constraint (issue #1471): Paystack's resolve endpoint rejects the
+/// placeholder codes `000` and `001` with a confusing provider error, so we
+/// fail cleanly at the API boundary instead. We only deny those specific
+/// codes — a blanket "no leading zero" rule would wrongly reject real CBN
+/// codes such as `070` (Fidelity Bank) and `076` (Polaris Bank).
 pub fn is_valid_bank_code(code: &str) -> bool {
+    const KNOWN_INVALID_CODES: &[&str] = &["000", "001"];
+
     code.len() == 3
         && code.chars().all(|c| c.is_ascii_digit())
-        && !code.starts_with('0')
+        && !KNOWN_INVALID_CODES.contains(&code)
 }
 
 /// NUBAN account numbers are exactly 10 digits.
@@ -174,7 +178,10 @@ pub fn validate_name(name: &str) -> Result<String, &'static str> {
 /// - At least 8 characters (improved from 1Password's minimum)
 /// - At least one uppercase letter
 /// - At least one digit
-/// - At least one special character
+/// - At least one special character: a printable ASCII non-alphanumeric
+///   character (e.g. `!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`, `-`, `_`, `.`).
+///   Whitespace (including spaces) does not count, and non-ASCII letters or
+///   digits (e.g. `é`, `中`) do not satisfy the requirement.
 ///
 /// Returns Ok(()) if valid, or Err with a Vec of specific requirement messages.
 pub fn validate_password(password: &str) -> Result<(), Vec<&'static str>> {
@@ -192,8 +199,13 @@ pub fn validate_password(password: &str) -> Result<(), Vec<&'static str>> {
         errors.push("must contain at least one digit");
     }
 
-    if !password.chars().any(|c| !c.is_alphanumeric()) {
-        errors.push("must contain at least one special character");
+    if !password
+        .chars()
+        .any(|c| c.is_ascii_graphic() && !c.is_ascii_alphanumeric())
+    {
+        errors.push(
+            "must contain at least one special character (printable ASCII non-alphanumeric; spaces do not count)",
+        );
     }
 
     if errors.is_empty() {
@@ -228,6 +240,13 @@ mod tests {
     }
 
     #[test]
+    fn bank_code_accepts_real_cbn_codes_starting_with_zero() {
+        // Issue #1571: real CBN codes that begin with `0` must be accepted.
+        assert!(is_valid_bank_code("070")); // Fidelity Bank
+        assert!(is_valid_bank_code("076")); // Polaris Bank
+    }
+
+    #[test]
     fn bank_code_rejects_wrong_length_or_non_digits() {
         assert!(!is_valid_bank_code("58"));
         assert!(!is_valid_bank_code("0580"));
@@ -243,9 +262,32 @@ mod tests {
             vec![
                 "must contain at least one uppercase letter",
                 "must contain at least one digit",
-                "must contain at least one special character",
+                "must contain at least one special character (printable ASCII non-alphanumeric; spaces do not count)",
             ]
         );
         assert!(validate_password("Sh0rt!").unwrap_err().contains(&"must be at least 8 characters"));
+    }
+
+    #[test]
+    fn password_rejects_non_ascii_letters_as_special_characters() {
+        // Issue #1567: Unicode letters must not satisfy the special-character check.
+        let err = validate_password("Password123é").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+        let err = validate_password("Password123中").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+    }
+
+    #[test]
+    fn password_rejects_space_as_special_character() {
+        // Issue #1567: a space is not a special character.
+        let err = validate_password("Password 123").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("special character")));
+    }
+
+    #[test]
+    fn password_accepts_printable_ascii_special_character() {
+        // Issue #1567: a valid ASCII special character passes.
+        assert!(validate_password("Password123!").is_ok());
+        assert!(validate_password("Password123@").is_ok());
     }
 }

@@ -6,6 +6,7 @@ use crate::models::{NewPayment, Payment, UpdatePaymentStatus};
 
 /// Columns selected for a [`Payment`] row.
 const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, flagged, payment_type";
+const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, confirmed_at, flagged";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {

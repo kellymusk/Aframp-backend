@@ -138,6 +138,8 @@ async fn register_rejects_private_targets_by_default() {
         "http://127.0.0.1:8080/hook",
         "http://localhost/hook",
         "http://169.254.169.254/latest/meta-data",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "http://10.0.0.5/hook",
         "http://[::1]/hook",
     ] {
