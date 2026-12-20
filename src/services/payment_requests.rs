@@ -286,6 +286,7 @@ pub async fn find_pending_by_wallet_and_memo(
             AND (pr.asset = $3 OR (pr.asset = 'native' AND $3 = 'XLM'))
             AND pr.status = 'pending'
             AND pr.cancelled_at IS NULL
+            AND pr.expires_at > now()
           LIMIT 1"
     ))
     .bind(wallet_address)
