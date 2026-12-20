@@ -401,6 +401,7 @@ async fn refund_failed_payout(
     .await?
     .rows_affected();
     if flipped == 1 {
+        crate::metrics::inc_withdrawal_failures();
         sqlx::query(
             "UPDATE balances
                 SET available = available + $2, updated_at = now()
@@ -599,6 +600,7 @@ pub async fn reconcile_withdrawal_status(
     let refund = status == WithdrawalStatus::Failed;
 
     if refund {
+        crate::metrics::inc_withdrawal_failures();
         sqlx::query(
             "UPDATE balances
                 SET available = available + $2, updated_at = now()
@@ -813,6 +815,7 @@ pub async fn reconcile_single_withdrawal(
             .rows_affected();
 
             if updated > 0 {
+                crate::metrics::inc_withdrawal_failures();
                 sqlx::query(
                     "UPDATE balances
                         SET available = available + $2, updated_at = now()
@@ -854,6 +857,7 @@ pub async fn reconcile_single_withdrawal(
             .rows_affected();
 
             if updated > 0 {
+                crate::metrics::inc_withdrawal_failures();
                 sqlx::query(
                     "UPDATE balances
                         SET available = available + $2, updated_at = now()

@@ -5,6 +5,7 @@ pub mod client_ip;
 mod config;
 mod error;
 mod etag;
+pub mod metrics;
 pub mod middleware;
 pub mod models;
 pub mod otp;
@@ -226,6 +227,7 @@ pub fn router(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/", axum::routing::get(|| async { "aframp" }))
         .route("/health", axum::routing::get(api::health::health))
+        .route("/metrics", axum::routing::get(metrics::handler))
         .route(
             "/health/detailed",
             axum::routing::get(api::health::detailed),

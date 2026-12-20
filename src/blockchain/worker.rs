@@ -39,10 +39,9 @@ pub async fn run(
         )
         .instrument(span.clone())
         .await;
-        span.record(
-            "poll_cycle_duration_ms",
-            started.elapsed().as_millis() as u64,
-        );
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        span.record("poll_cycle_duration_ms", elapsed_ms);
+        crate::metrics::observe_deposit_poll(elapsed_ms);
         if let Err(err) = result {
             tracing::warn!(error = %err, "deposit poll failed");
         }
@@ -363,6 +362,7 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         }
     }
 
+    crate::metrics::inc_deposits_processed();
     Ok(())
 }
 

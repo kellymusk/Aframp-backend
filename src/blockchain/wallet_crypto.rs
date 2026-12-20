@@ -3,6 +3,18 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
+//! AES-256-GCM encryption for wallet secret seeds.
+//!
+//! Ciphertext format (hex-encoded as a single string):
+//!
+//! ```text
+//! nonce (12 bytes) || ciphertext (len(plaintext) bytes) || GCM tag (16 bytes)
+//! ```
+//!
+//! A fresh random nonce is generated for every call to [`encrypt`]. Changing
+//! this layout breaks decryption of every stored wallet, so it is pinned by a
+//! fixed-vector regression test in `tests/wallet_crypto_tests.rs`.
+
 const NONCE_LEN: usize = 12;
 
 // NOTE: Error messages in this module must never include ciphertext bytes,

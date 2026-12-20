@@ -262,6 +262,69 @@ mod tests {
         let unknown = ErrorCode::Unauthorized;
         let wrong_password = ErrorCode::Unauthorized;
         assert_eq!(unknown, wrong_password);
+/// Changes the password, then revokes every outstanding token for the user
+/// (including the one used for this request) so a stolen session stops
+/// working. A fresh token is issued so the current client stays logged in.
+/// See `docs/change-password-session-revocation.md`.
+pub async fn change_password(
+    State(state): State<AppState>,
+    Session(claims): Session,
+    Json(req): Json<ChangePasswordRequest>,
+) -> ApiResult<impl IntoResponse> {
+    if req.new_password.len() > MAX_PASSWORD_LEN {
+        return Err(bad_request_field(
+            "new_password",
+            "must be at most 1024 characters",
+        ));
+    }
+    if let Err(errors) = validate_password(&req.new_password) {
+        let message = format!("password {}", errors.join(", "));
+        return Err(bad_request_field("new_password", &message));
+    }
+
+    users::change_password(
+        &state.db,
+        claims.sub,
+        &req.current_password,
+        &req.new_password,
+    )
+    .await
+    .map_err(|err| match err {
+        users::ChangePasswordError::WrongCurrentPassword => {
+            bad_request_field("current_password", "current password is incorrect")
+        }
+        users::ChangePasswordError::Hash | users::ChangePasswordError::Database(_) => internal(err),
+    })?;
+
+    // Invalidate every session issued before the password change.
+    jwt::revoke_all_for_user(&state.db, claims.sub)
+        .await
+        .map_err(internal)?;
+    jwt::revoke(&state.db, &claims).await.map_err(internal)?;
+
+    let token = jwt::sign(
+        &state.jwt_secret,
+        claims.sub,
+        claims.merchant_id,
+        claims.is_admin,
+    )
+    .map_err(internal)?;
+    authenticated(
+        &state,
+        AuthResponse {
+            token,
+            user_id: claims.sub,
+            merchant_id: claims.merchant_id,
+        },
+    )
+}
+
+/// Sets the session cookie for browsers and echoes the token for API clients.
+fn authenticated(state: &AppState, body: AuthResponse) -> ApiResult<impl IntoResponse> {
+    let cookie = state.cookie.session(&body.token).map_err(internal)?;
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)))
+}
+
 /// Rotates the session: the presented token is revoked (its `jti` is added to
 /// `revoked_tokens`) and a fresh token is issued in its place. This means a
 /// stolen copy of the original token stops working the moment the legitimate

@@ -190,8 +190,12 @@ pub async fn login(
     .execute(db)
     .await?;
 
+    // Each user owns at most one merchant (enforced by application logic).
+    // The ORDER BY is defensive: if that invariant is ever broken, login
+    // still deterministically picks the first-created merchant.
     let merchant = sqlx::query_as::<_, Merchant>(
-        "SELECT id, user_id, name, suspended_at, created_at, updated_at FROM merchants WHERE user_id = $1 LIMIT 1",
+        "SELECT id, user_id, name, suspended_at, created_at, updated_at FROM merchants
+          WHERE user_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1",
     )
     .bind(user.id)
     .fetch_optional(db)
@@ -324,12 +328,60 @@ pub async fn user_profile_by_id(
 
 #[tracing::instrument(skip_all, err, fields(%user_id))]
 pub async fn merchant_by_user(db: &PgPool, user_id: Uuid) -> Result<Option<Merchant>, sqlx::Error> {
+    // Each user owns at most one merchant (enforced by application logic).
+    // The ORDER BY is defensive: if that invariant is ever broken, this still
+    // deterministically returns the first-created merchant.
     sqlx::query_as::<_, Merchant>(
-        "SELECT id, user_id, name, suspended_at, created_at, updated_at FROM merchants WHERE user_id = $1 LIMIT 1",
+        "SELECT id, user_id, name, suspended_at, created_at, updated_at FROM merchants
+          WHERE user_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(db)
     .await
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChangePasswordError {
+    #[error("current password is incorrect")]
+    WrongCurrentPassword,
+    #[error("failed to hash password")]
+    Hash,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Verifies `current_password`, stores the new hash and stamps
+/// `password_changed_at`. The caller is responsible for revoking the user's
+/// outstanding tokens afterwards.
+pub async fn change_password(
+    db: &PgPool,
+    user_id: Uuid,
+    current_password: &str,
+    new_password: &str,
+) -> Result<(), ChangePasswordError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(stored) = stored else {
+        return Err(ChangePasswordError::WrongCurrentPassword);
+    };
+    if !password::verify(current_password, &stored) {
+        return Err(ChangePasswordError::WrongCurrentPassword);
+    }
+    let new_hash = password::hash(new_password).map_err(|_| ChangePasswordError::Hash)?;
+    sqlx::query(
+        "UPDATE users
+            SET password_hash = $2, password_changed_at = $3, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(&new_hash)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[tracing::instrument(skip_all, err, fields(%merchant_id))]
