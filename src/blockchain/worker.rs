@@ -181,7 +181,9 @@ fn webhook_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(merchant_webhooks::delivery_client)
 }
 
-/// Sizes above which a deposit is flagged for review (it is still credited).
+/// Sizes above which a deposit is flagged for review. Flagged deposits are
+/// held in the wallet's `pending` balance rather than credited directly to
+/// `available`, so operators can review them before funds are spendable.
 /// Raw stroops, compared per asset.
 #[derive(Debug, Clone, Copy)]
 pub struct DepositAnomalyThresholds {
@@ -212,12 +214,15 @@ fn anomaly_thresholds() -> DepositAnomalyThresholds {
 
 /// Flags (and logs at warn) a freshly recorded deposit that is unusually
 /// large on its own or pushes the merchant's last-hour total over the limit.
+///
+/// Returns `true` when the deposit was flagged, so the caller can hold it in
+/// `pending` instead of crediting `available`.
 async fn flag_if_anomalous(
     db: &PgPool,
     payment_id: uuid::Uuid,
     merchant_id: uuid::Uuid,
     d: &DetectedDeposit,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let limits = anomaly_thresholds();
     let hourly = payments::deposits_in_last_hour(db, merchant_id, &d.asset)
         .await
@@ -231,7 +236,7 @@ async fn flag_if_anomalous(
         reasons.push("hourly_volume_exceeds_threshold");
     }
     if reasons.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     tracing::warn!(
         payment_id = %payment_id,
@@ -244,7 +249,7 @@ async fn flag_if_anomalous(
     payments::flag_anomaly(db, payment_id, &reasons)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 /// Normalises an asset code for comparison: the native asset is reported by
@@ -264,8 +269,9 @@ fn same_asset(a: &str, b: &str) -> bool {
     normalise_asset(a).eq_ignore_ascii_case(normalise_asset(b))
 }
 
-/// Processes a single detected deposit: records it, credits the wallet, and
-/// settles any matching pending payment request.
+/// Processes a single detected deposit: records it, evaluates the anomaly
+/// check, credits the wallet (to `pending` when flagged, otherwise to
+/// `available`), and settles any matching pending payment request.
 async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> {
     let wallet = wallets::find_by_address(db, &d.address)
         .await
@@ -293,16 +299,24 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         }
     };
 
+    // Evaluate the anomaly check *before* crediting so a flagged deposit can
+    // be held in `pending` rather than landing directly in `available`.
+    let flagged = flag_if_anomalous(db, payment.id, wallet.merchant_id, &d).await?;
+
     let update = UpdateBalance {
         wallet_id: wallet.id,
         asset: d.asset.clone(),
         delta_stroops: d.amount_stroops,
     };
-    balances::apply_delta(db, &update)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    flag_if_anomalous(db, payment.id, wallet.merchant_id, &d).await?;
+    if flagged {
+        balances::apply_pending_delta(db, &update)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        balances::apply_delta(db, &update)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Settle a matching pending payment request. The request may have been
     // created with `asset = 'native'` while Horizon reports `XLM`, so match
@@ -352,5 +366,54 @@ mod tests {
         assert_eq!(normalise_asset("NATIVE"), "XLM");
         assert_eq!(normalise_asset("XLM"), "XLM");
         assert_eq!(normalise_asset("USDC"), "USDC");
+    }
+
+    /// A deposit above the single-deposit threshold must be held in `pending`
+    /// and must not increase the wallet's `available` balance.
+    #[tokio::test]
+    async fn anomalous_deposit_lands_in_pending_not_available() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let limits = anomaly_thresholds();
+        let amount = limits.max_single_stroops + 1;
+
+        let merchant = crate::models::NewMerchant {
+            name: "anomaly-test".to_string(),
+            email: "anomaly@example.com".to_string(),
+            api_key_hash: "hash".to_string(),
+            webhook_url: None,
+        };
+        let merchant = crate::services::merchants::create(&db, &merchant)
+            .await
+            .expect("create merchant");
+        let wallet = crate::services::wallets::create(
+            &db,
+            merchant.id,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "XLM",
+        )
+        .await
+        .expect("create wallet");
+
+        let deposit = DetectedDeposit {
+            address: wallet.address.clone(),
+            tx_hash: "anomaly-tx-hash".to_string(),
+            from_address: "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            asset: "XLM".to_string(),
+            amount_stroops: amount,
+            memo: None,
+        };
+        process_deposit(&db, deposit).await.expect("process deposit");
+
+        let balances = crate::services::balances::get_balances(&db, wallet.id)
+            .await
+            .expect("get balances");
+        let entry = balances
+            .iter()
+            .find(|b| same_asset(&b.asset, "XLM"))
+            .expect("balance entry");
+        assert_eq!(entry.available_stroops, 0, "flagged deposit must not be available");
+        assert_eq!(entry.pending_stroops, amount, "flagged deposit must be pending");
     }
 }
