@@ -228,3 +228,50 @@ async fn api_key_stops_working_after_account_deletion() {
         "a deleted account's key must not authenticate"
     );
 }
+
+/// #1617 — erasing an account must also delete the merchant's `api_keys` rows,
+/// not merely stop them authenticating (`api_keys::authenticate` already skips
+/// keys whose owner has `deleted_at` set, see the test above).
+///
+/// Ignored until a maintainer adds the `DELETE FROM api_keys` step to the
+/// account-erasure flow in `src/services/users.rs` (`anonymize_and_delete`);
+/// the design is in `docs/adr/ADR-005-account-deletion.md`.
+#[tokio::test]
+#[ignore = "#1617: awaiting maintainer change in src/services/users.rs to delete api_keys rows on account erasure"]
+async fn account_deletion_removes_the_api_key_rows() {
+    let state = state().await;
+    let db = state.db.clone();
+    let app = aframp::router(state);
+    let (token, merchant_id) = ensure_merchant(&app, "api_keys_rows_deleted").await;
+    let (status, created) = send(
+        app.clone(),
+        "POST",
+        "/api-keys",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM api_keys WHERE merchant_id = $1::uuid")
+            .bind(&merchant_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(before, 1, "the merchant should own the key we just created");
+
+    let (status, _) = send(app.clone(), "DELETE", "/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM api_keys WHERE merchant_id = $1::uuid")
+            .bind(&merchant_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, 0,
+        "deleting the account must delete its API keys, not just stop them authenticating"
+    );
+}

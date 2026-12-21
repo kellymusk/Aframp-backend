@@ -245,13 +245,26 @@ paths:
       summary: Current user profile
       description: >
         The JWT carries only ids, so call this after a page reload to render
-        human-readable identity without forcing a re-login.
+        human-readable identity without forcing a re-login. Supports
+        conditional requests: send back the `ETag` from a prior response as
+        `If-None-Match` to get `304 Not Modified` when the profile, wallet and
+        balance are unchanged. The `ETag` changes whenever the user or merchant
+        record is updated or the XLM balance moves. Responses are
+        `Cache-Control: private, no-cache`.
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
       responses:
         '200':
           description: Profile
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Me' }
+        '304':
+          description: Not Modified — client's cached profile is still current
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
@@ -1956,7 +1969,7 @@ components:
       description: Seconds to wait before retrying. Sent on 429 and 423 responses that carry retry_after_secs.
       schema: { type: integer, minimum: 0 }
     ETag:
-      description: Hash of the response payload. Echo it back as If-None-Match to poll cheaply.
+      description: Opaque validator for the response (a hash of the payload, or of the data it is built from). Echo it back as If-None-Match to poll cheaply.
       schema: { type: string }
 
   responses:
