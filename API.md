@@ -446,6 +446,8 @@ No auth — a browser holding an expired or malformed session still needs to cle
 
 It also revokes the presented token (the `Authorization: Bearer` header, or the session cookie if no header is sent): the token's `jti` goes on a server-side revocation list until the token would have expired, so a copy of it held elsewhere is rejected with `401` from then on. Other sessions of the same user are unaffected.
 
+**Legacy tokens cannot be revoked.** Tokens issued before the `jti` claim was introduced carry no token id, so there is nothing to put on the revocation list. Logging out with one still returns `204` and clears the cookie, but the token itself keeps working until it expires (at most 24 hours after issue). This is a known limitation, not an error, and it applies only to tokens issued before `jti` existed; every token the server issues today has one. Covered by `logout_with_a_legacy_token_without_jti_succeeds_but_cannot_revoke_it` in `tests/token_revocation.rs`.
+
 ### `GET /me`
 Auth required. The signed-in user's profile. The JWT carries only ids, so call this after a reload to render anything human-readable without forcing a re-login.
 
@@ -818,6 +820,23 @@ A brand-new merchant therefore sees a zero entry per supported asset rather than
 ```
 
 See [`docs/proposals/1247-balance-supported-assets.md`](docs/proposals/1247-balance-supported-assets.md).
+
+### `GET /balances/supported-assets`
+Auth required. The assets a merchant can be paid in, so a new merchant with no deposits yet knows what to request payment in (`GET /balance` only lists an asset once a deposit has arrived). The list is the same for every merchant. See [`docs/proposals/1621-supported-assets-endpoint.md`](docs/proposals/1621-supported-assets-endpoint.md).
+
+`200` →
+```json
+[
+  { "asset": "XLM",  "network": "stellar", "min_deposit_stroops": 10000000 },
+  { "asset": "cNGN", "network": "stellar", "min_deposit_stroops": 10000000 }
+]
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `asset` | string | Asset code, as used in `asset` fields and filters elsewhere in the API. |
+| `network` | string | Network the asset is held and received on. |
+| `min_deposit_stroops` | integer | Smallest deposit worth sending, in stroops. |
 
 ### `GET /transactions`
 Auth required. Detected incoming payments, newest first.

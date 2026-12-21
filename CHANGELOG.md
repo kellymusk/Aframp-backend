@@ -74,6 +74,17 @@ headings.
 - `claimable_balance_created` operation type is now detected by the deposit
   worker in addition to `payment`, `create_account`, and
   `path_payment_strict_*`.
+- `GET /balances/supported-assets` is documented in `openapi.yaml` and
+  `API.md` (`[{ asset, network, min_deposit_stroops }]`); the server change is
+  described in `docs/proposals/1621-supported-assets-endpoint.md` and is not
+  live yet (#1621).
+- `from` / `to` on `GET /transactions` accept RFC 3339 timestamps as well as
+  dates in the documented contract; making them work together with `cursor` is
+  described in `docs/proposals/1619-transactions-range-cursor.md` (#1619).
+- Audit of `payment_requests.memo` uniqueness
+  (`docs/proposals/1620-payment-request-memo-uniqueness.md`) and tests pinning
+  it (#1620); a note on `POST /logout` with a legacy token that has no `jti`,
+  and a test for it (#1618).
 
 ### Changed
 - The `/admin` dashboard CSP script hash is now a compile-time constant

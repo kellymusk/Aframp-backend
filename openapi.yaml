@@ -839,6 +839,27 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /balances/supported-assets:
+    get:
+      tags: [Money]
+      summary: Assets the platform supports
+      description: >
+        The assets a merchant can be paid in, with the network each one
+        settles on and the smallest deposit worth sending. The list is the
+        same for every merchant and does not depend on balances, so a new
+        merchant with no deposits yet can still see which assets to request
+        payment in (`GET /balance` only lists assets once a deposit arrives).
+        Amounts are in stroops, like every other amount in this API.
+      responses:
+        '200':
+          description: Supported assets
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SupportedAsset' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /transactions:
     get:
       tags: [Money]
@@ -876,27 +897,29 @@ paths:
           in: query
           required: false
           description: >
-            Start of the date range, inclusive. ISO 8601 calendar date
-            (`YYYY-MM-DD`), interpreted as midnight UTC. Only payments created
-            on or after this date are returned. When combined with `cursor`,
-            the cursor still applies; the range narrows the result set.
-            A malformed date, or `from` later than `to`, returns 400
+            Start of the date range, inclusive. Either an ISO 8601 calendar
+            date (`YYYY-MM-DD`), taken as midnight UTC, or an RFC 3339
+            timestamp, used as given. Only payments created on or after it are
+            returned. Combines with `asset`, `status` and `cursor` (AND): keep
+            sending the same `from`/`to` with each `cursor` and follow
+            `next_cursor` until it is null to get every match, newest first.
+            A malformed value, or `from` later than `to`, returns 400
             INVALID_PARAMETERS on field `from`.
           schema:
             type: string
-            format: date
             example: '2025-03-01'
         - name: to
           in: query
           required: false
           description: >
-            End of the date range, inclusive. ISO 8601 calendar date
-            (`YYYY-MM-DD`), interpreted as 23:59:59.999 UTC. Only payments
-            created on or before this date are returned. A malformed date
-            returns 400 INVALID_PARAMETERS on field `to`.
+            End of the date range, inclusive. Either an ISO 8601 calendar
+            date (`YYYY-MM-DD`), which covers that whole day up to 23:59:59.999
+            UTC, or an RFC 3339 timestamp, used as given. Only payments created
+            on or before it are returned. A malformed value returns 400
+            INVALID_PARAMETERS on field `to`. A valid range with no payments is
+            `200` with an empty `data` array.
           schema:
             type: string
-            format: date
             example: '2025-03-31'
       responses:
         '200':
@@ -2343,6 +2366,25 @@ components:
             the request has been paid or partially paid. For path payments
             (strict-send) this can be less than the requested amount_stroops;
             a shortfall marks the request 'partial' rather than 'paid'.
+
+    SupportedAsset:
+      type: object
+      required: [asset, network, min_deposit_stroops]
+      properties:
+        asset:
+          type: string
+          description: Asset code, as used in `asset` fields and filters across the API.
+          example: XLM
+        network:
+          type: string
+          description: Network the asset is held and received on.
+          example: stellar
+        min_deposit_stroops:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Smallest deposit worth sending in this asset, in stroops.
+          example: 10000000
 
     BalanceEnvelope:
       type: object
