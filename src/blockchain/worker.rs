@@ -304,14 +304,20 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         amount_stroops: d.amount_stroops,
         memo: d.memo.clone(),
     };
-    let payment = match payments::insert_deposit(db, &new_payment).await {
-        Ok(p) => p,
+    let (payment, is_new) = match payments::record_deposit_if_new(db, new_payment).await {
+        Ok(result) => result,
         Err(err) => {
-            // Duplicate tx hash: already processed on an earlier poll.
-            tracing::debug!(error = %err, tx_hash = %d.tx_hash, "deposit already recorded");
-            return Ok(());
+            return Err(err.to_string());
         }
     };
+
+    // Deduplication is scoped to (tx_hash, wallet_address). A replay to the
+    // same wallet is ignored before any balance mutation; the same hash at a
+    // different wallet remains a legitimate, separately credited deposit.
+    if !is_new {
+        tracing::debug!(tx_hash = %d.tx_hash, address = %d.address, "deposit already recorded");
+        return Ok(());
+    }
 
     // Evaluate the anomaly check *before* crediting so a flagged deposit can
     // be held in `pending` rather than landing directly in `available`.
