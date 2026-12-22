@@ -263,6 +263,10 @@ struct OperationRecord {
     account: Option<String>,
     #[serde(default)]
     amount: Option<String>,
+    /// The amount that arrived at the destination for strict-send operations.
+    /// `amount` is the input amount sent by the source in that case.
+    #[serde(default)]
+    amount_received: Option<String>,
     #[serde(default)]
     starting_balance: Option<String>,
     #[serde(default)]
@@ -388,7 +392,10 @@ fn record_to_deposit(record: OperationRecord, address: &str) -> Option<DetectedD
         }
         // `path_payment_strict_send` uses `destination` instead of `to`.
         "path_payment_strict_send" if record.destination.as_deref() == Some(address) => {
-            record.amount.as_deref()
+            record
+                .amount_received
+                .as_deref()
+                .or(record.amount.as_deref())
         }
         // `claimable_balance_created`: funds delivered when claimant
         // destination matches the wallet address.
@@ -690,6 +697,29 @@ mod tests {
         let deposit = record_to_deposit(rec, addr).expect("strict_send should be detected");
         assert_eq!(deposit.amount_stroops, 50_000_000);
         assert_eq!(deposit.destination, addr);
+    }
+
+    #[test]
+    fn strict_send_uses_received_amount_over_sent_amount() {
+        let addr = "GDESK...WALLET";
+        let mut rec = make_record("path_payment_strict_send");
+        rec.destination = Some(addr.to_string());
+        rec.amount = Some("5.0000000".to_string());
+        rec.amount_received = Some("7.5000000".to_string());
+
+        let deposit = record_to_deposit(rec, addr).expect("strict_send should be detected");
+        assert_eq!(deposit.amount_stroops, 75_000_000);
+    }
+
+    #[test]
+    fn strict_send_falls_back_to_sent_amount_when_received_is_missing() {
+        let addr = "GDESK...WALLET";
+        let mut rec = make_record("path_payment_strict_send");
+        rec.destination = Some(addr.to_string());
+        rec.amount = Some("5.0000000".to_string());
+
+        let deposit = record_to_deposit(rec, addr).expect("strict_send should be detected");
+        assert_eq!(deposit.amount_stroops, 50_000_000);
     }
 
     #[test]
