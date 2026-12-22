@@ -18,6 +18,32 @@ use crate::AppState;
 /// How long an email-change confirmation token stays valid.
 const EMAIL_CHANGE_TTL_MINS: i64 = 30;
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MerchantView {
+    pub id: Uuid,
+    pub name: String,
+    pub suspended_at: Option<chrono::DateTime<Utc>>,
+    pub created_at: chrono::DateTime<Utc>,
+}
+
+/// `GET /me/merchant` — merchant-only profile for clients that do not need
+/// the user identity returned by `GET /me`.
+pub async fn get_me_merchant(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Json<MerchantView>> {
+    let merchant_id = merchant_id(&auth)?;
+    let merchant = sqlx::query_as::<_, MerchantView>(
+        "SELECT id, name, suspended_at, created_at FROM merchants WHERE id = $1",
+    )
+    .bind(merchant_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(internal)?
+    .ok_or_else(|| not_found(ErrorCode::MerchantNotFound, "merchant not found"))?;
+    Ok(Json(merchant))
+}
+
 /// `GET /merchants/me` — the signed-in user's merchant profile on its own,
 /// separate from the auth-identity `GET /me`, so richer business fields can be
 /// surfaced here without bloating the identity endpoint.

@@ -316,6 +316,21 @@ paths:
               description: aframp_session with Max-Age=0
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /me/merchant:
+    get:
+      tags: [Auth]
+      summary: Current merchant profile
+      description: Returns merchant fields for the authenticated user's merchant.
+      responses:
+        '200':
+          description: Merchant profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MerchantView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /me/sessions:
     get:
       tags: [Auth]
@@ -2001,6 +2016,14 @@ components:
         name: { type: string }
         email: { type: string, nullable: true }
         pending_email: { type: string, nullable: true }
+    MerchantView:
+      type: object
+      required: [id, name, suspended_at, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        suspended_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
     ApiError:
       type: object
       required: [error, code]
