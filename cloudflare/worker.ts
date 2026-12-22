@@ -15,6 +15,8 @@ export interface Env {
   CORS_ALLOWED_ORIGINS: string;
   COOKIE_SECURE: string;
   COOKIE_SAME_SITE: string;
+  /** Secret required from callers before a request reaches the container. */
+  AFRAMP_EDGE_SECRET: string;
 }
 
 // One named instance prevents duplicate Stellar polling and is sufficient for
@@ -45,7 +47,20 @@ function primaryContainer(env: Env) {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    return primaryContainer(env).fetch(request);
+    const supplied = request.headers.get("X-Aframp-Edge-Secret");
+    if (!env.AFRAMP_EDGE_SECRET || supplied !== env.AFRAMP_EDGE_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+
+    // Never trust a client-supplied forwarding chain. The container sees only
+    // the address Cloudflare established for this request.
+    const headers = new Headers(request.headers);
+    headers.delete("X-Aframp-Edge-Secret");
+    headers.set(
+      "X-Forwarded-For",
+      request.headers.get("CF-Connecting-IP") ?? "unknown",
+    );
+    return primaryContainer(env).fetch(new Request(request, { headers }));
   },
 
   // Keep the singleton alive so the backend's 60-second Stellar polling loop
