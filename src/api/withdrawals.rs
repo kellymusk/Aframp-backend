@@ -77,14 +77,22 @@ pub async fn verify_bank(
 #[derive(Deserialize)]
 pub struct WithdrawalFeeParams {
     pub amount_stroops: i64,
+    /// Asset code to quote fees for. Defaults to `cNGN` (the only currently
+    /// supported withdrawal asset). Pass an explicit value to future-proof
+    /// clients as multi-asset withdrawals are added.
+    pub asset: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 pub struct WithdrawalFeeResponse {
     pub amount_stroops: i64,
+    pub asset: String,
     pub fee_stroops: i64,
     pub net_amount_stroops: i64,
 }
+
+/// Supported withdrawal assets. Extend this list as new assets are onboarded.
+const SUPPORTED_WITHDRAWAL_ASSETS: &[&str] = &["cNGN"];
 
 pub async fn withdrawal_fee(
     _auth: AuthUser,
@@ -97,11 +105,20 @@ pub async fn withdrawal_fee(
         ));
     }
 
+    let asset = params.asset.as_deref().unwrap_or("cNGN");
+    if !SUPPORTED_WITHDRAWAL_ASSETS.contains(&asset) {
+        return Err(bad_request_field(
+            "asset",
+            "unsupported asset; currently only cNGN withdrawals are supported",
+        ));
+    }
+
     let (fee_stroops, net_amount_stroops) =
         withdrawals::calculate_withdrawal_fee(params.amount_stroops);
 
     Ok(Json(WithdrawalFeeResponse {
         amount_stroops: params.amount_stroops,
+        asset: asset.to_owned(),
         fee_stroops,
         net_amount_stroops,
     }))

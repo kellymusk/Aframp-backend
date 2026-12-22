@@ -118,6 +118,19 @@ pub async fn transactions(
     Ok(Json(page))
 }
 
+pub async fn transaction_by_id(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminTransactionRow>> {
+    admin.require_financials()?;
+    let row = admin::transaction_by_id(&state.db, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found(ErrorCode::TransactionNotFound, "transaction not found"))?;
+    Ok(Json(row))
+}
+
 pub async fn withdrawals(
     State(state): State<AppState>,
     admin: AdminUser,

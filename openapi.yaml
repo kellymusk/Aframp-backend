@@ -1501,6 +1501,33 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /admin/transactions/{id}:
+    get:
+      tags: [Admin]
+      summary: Single transaction lookup by ID
+      description: |
+        Retrieve a single payment transaction by its UUID. Useful when an
+        operator receives a support ticket referencing a specific transaction ID
+        and needs the full row without paging through the list.
+      security:
+        - adminBearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      x-admin-roles: [super_admin, finance]
+      responses:
+        '200':
+          description: Transaction row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminTransactionRow' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /admin/withdrawals:
     get:
       tags: [Admin]
@@ -1687,6 +1714,13 @@ paths:
           in: query
           required: true
           schema: { type: integer, format: int64, minimum: 1 }
+        - name: asset
+          in: query
+          required: false
+          description: |
+            Asset to quote fees for. Defaults to `cNGN` (the only currently
+            supported withdrawal asset). Returns 400 for unsupported assets.
+          schema: { type: string, default: cNGN, example: cNGN }
       responses:
         '200':
           description: Fee quote
@@ -1694,9 +1728,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [amount_stroops, fee_stroops, net_amount_stroops]
+                required: [amount_stroops, asset, fee_stroops, net_amount_stroops]
                 properties:
                   amount_stroops: { type: integer, format: int64 }
+                  asset: { type: string, example: cNGN }
                   fee_stroops: { type: integer, format: int64 }
                   net_amount_stroops: { type: integer, format: int64 }
         '400': { $ref: '#/components/responses/BadRequest' }
