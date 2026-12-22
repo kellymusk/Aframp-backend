@@ -147,7 +147,7 @@ cross-site sending:
 ```caddyfile
 pay.example.com {
     encode gzip
-    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    header Strict-Transport-Security "max-age=63072000; includeSubDomains"
 
     handle /api/* {
         uri strip_prefix /api
@@ -170,7 +170,7 @@ from `Dockerfile`) with the environment from the checklist below, and run
 ### HSTS
 
 When `APP_ENV=production` the backend emits
-`Strict-Transport-Security: max-age=31536000; includeSubDomains` on every
+`Strict-Transport-Security: max-age=63072000; includeSubDomains` on every
 response itself, so HSTS is present even if the proxy forgets it. The
 `header Strict-Transport-Security` directive in the Caddyfile above is
 therefore a defense-in-depth duplicate: the backend only adds the header when
@@ -226,7 +226,7 @@ secret is shorter than 32 bytes. See `src/config.rs` and `.env.example`.
 | `COOKIE_SAME_SITE` | no (`lax`) | `none` only for a cross-origin frontend. |
 | `DB_MAX_CONNECTIONS` / `DB_MIN_CONNECTIONS` / `DB_ACQUIRE_TIMEOUT_SECS` | no | Size to your Postgres tier's connection limit. |
 | `LOG_FORMAT` | no (`text`) | `json` for log aggregators. |
-| `APP_ENV` | no (`development`) | Set to `production` to enable HSTS (`Strict-Transport-Security: max-age=31536000; includeSubDomains`) on all responses. Suppressed otherwise. |
+| `APP_ENV` | no (`development`) | Set to `production` to enable HSTS (`Strict-Transport-Security: max-age=63072000; includeSubDomains`) on all responses. Suppressed otherwise. |
 
 ---
 

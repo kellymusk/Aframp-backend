@@ -185,7 +185,7 @@ pub fn security_headers_layer(
             if is_production {
                 response.headers_mut().insert(
                     axum::http::header::STRICT_TRANSPORT_SECURITY,
-                    axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+                    axum::http::HeaderValue::from_static(middleware::HSTS_VALUE),
                 );
             }
             response
