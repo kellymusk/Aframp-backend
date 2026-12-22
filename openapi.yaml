@@ -575,6 +575,17 @@ paths:
       description: >
         The core POS action. Returns a SEP-0007 URI to render as a QR code.
         sep7_uri is null for non-XLM assets (no cNGN issuer address configured yet).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 255 }
+          description: >
+            Optional client-generated key (#1648). Resubmitting the same key
+            returns the originally created payment request (same id, memo and
+            sep7_uri) instead of creating a second one for the same order.
+            Keys are scoped per merchant; omit the header to keep the
+            create-a-new-request-every-time behaviour.
       requestBody:
         required: true
         content:

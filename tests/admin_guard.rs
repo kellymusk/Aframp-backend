@@ -416,32 +416,50 @@ async fn admin_roles_gate_financial_and_personal_data() {
         StatusCode::OK
     );
     assert_eq!(
-        status_of(&app, &support, "/admin/withdrawals").await,
-        StatusCode::FORBIDDEN
+        status_of(&app, &support, "/admin/wallets").await,
+        StatusCode::OK
     );
     assert_eq!(
-        status_of(&app, &support, "/admin/overview").await,
-        StatusCode::FORBIDDEN
+        status_of(&app, &support, "/admin/webhooks/health").await,
+        StatusCode::OK
     );
+    // A view-only (support) admin must not read any financial route.
+    for path in [
+        "/admin/overview",
+        "/admin/transactions",
+        "/admin/withdrawals",
+        "/admin/payment-requests",
+    ] {
+        assert_eq!(
+            status_of(&app, &support, path).await,
+            StatusCode::FORBIDDEN,
+            "support admin must not read {path}"
+        );
+    }
 
     let finance = admin_token(&app, &db).await;
     set_admin_role(&app, &db, &finance, Some("finance")).await;
-    assert_eq!(
-        status_of(&app, &finance, "/admin/withdrawals").await,
-        StatusCode::OK
-    );
-    assert_eq!(
-        status_of(&app, &finance, "/admin/overview").await,
-        StatusCode::OK
-    );
-    assert_eq!(
-        status_of(&app, &finance, "/admin/users").await,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        status_of(&app, &finance, "/admin/merchants").await,
-        StatusCode::FORBIDDEN
-    );
+    // A finance admin can read every financial route, including the
+    // transactions endpoint a view-only admin is blocked from.
+    for path in [
+        "/admin/overview",
+        "/admin/transactions",
+        "/admin/withdrawals",
+        "/admin/payment-requests",
+    ] {
+        assert_eq!(
+            status_of(&app, &finance, path).await,
+            StatusCode::OK,
+            "finance admin should read {path}"
+        );
+    }
+    for path in ["/admin/users", "/admin/merchants"] {
+        assert_eq!(
+            status_of(&app, &finance, path).await,
+            StatusCode::FORBIDDEN,
+            "finance admin must not read personal data at {path}"
+        );
+    }
 
     // No role recorded (an admin from before roles) keeps full access.
     let legacy = admin_token(&app, &db).await;

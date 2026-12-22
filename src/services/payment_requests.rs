@@ -35,12 +35,12 @@ const MEMO_ATTEMPTS: usize = 3;
 
 /// Columns selected for a [`PaymentRequest`] row.
 const PR_COLS: &str = "id, merchant_id, wallet_id, amount_stroops, asset, memo, status, payment_id,
-                       expires_at, cancelled_at, created_at, updated_at, description";
+                       expires_at, cancelled_at, created_at, updated_at, description, idempotency_key";
 
 /// Columns selected for a [`PaymentRequestWithWallet`] row (`pr` joined to `w`).
 const PR_WALLET_COLS: &str = "pr.id, pr.merchant_id, pr.wallet_id, pr.amount_stroops, pr.asset, pr.memo,
                               pr.status, pr.payment_id, pr.expires_at, pr.cancelled_at, pr.created_at,
-                              pr.updated_at, pr.description, w.address, w.network";
+                              pr.updated_at, pr.description, pr.idempotency_key, w.address, w.network";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentRequestError {
@@ -141,6 +141,42 @@ pub async fn create_payment_request(
     expires_in_secs: Option<i64>,
     description: Option<String>,
 ) -> Result<PaymentRequest, PaymentRequestError> {
+    create_payment_request_idempotent(
+        db,
+        merchant_id,
+        wallet_id,
+        amount_stroops,
+        asset,
+        expires_in_secs,
+        description,
+        None,
+    )
+    .await
+}
+
+/// Creates a payment request, optionally guarded by an idempotency key
+/// (#1648, same contract as withdrawals).
+///
+/// When `idempotency_key` is `Some`, a retry that reuses the same key for the
+/// same merchant returns the previously created request instead of minting a
+/// second one (with a second memo and QR code) for the same order. The key is
+/// persisted on the row, so the lookup survives restarts and concurrent
+/// retries; the unique partial index from migration 0043 backs the insert.
+pub async fn create_payment_request_idempotent(
+    db: &PgPool,
+    merchant_id: Uuid,
+    wallet_id: Uuid,
+    amount_stroops: i64,
+    asset: String,
+    expires_in_secs: Option<i64>,
+    description: Option<String>,
+    idempotency_key: Option<&str>,
+) -> Result<PaymentRequest, PaymentRequestError> {
+    if let Some(key) = idempotency_key {
+        if let Some(existing) = find_by_idempotency_key(db, merchant_id, key).await? {
+            return Ok(existing);
+        }
+    }
     if amount_stroops <= 0 {
         return Err(PaymentRequestError::InvalidAmount);
     }
@@ -168,8 +204,10 @@ pub async fn create_payment_request(
     loop {
         let memo = generate_memo();
         let result = sqlx::query_as::<_, PaymentRequest>(&format!(
-            "INSERT INTO payment_requests (merchant_id, wallet_id, amount_stroops, asset, memo, expires_at, description)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "INSERT INTO payment_requests (merchant_id, wallet_id, amount_stroops, asset, memo, expires_at, description, idempotency_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (merchant_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+             DO NOTHING
              RETURNING {PR_COLS}"
         ))
         .bind(merchant_id)
@@ -179,17 +217,47 @@ pub async fn create_payment_request(
         .bind(&memo)
         .bind(expires_at)
         .bind(&description)
-        .fetch_one(db)
+        .bind(idempotency_key)
+        .fetch_optional(db)
         .await;
 
         match result {
+            Ok(Some(pr)) => return Ok(pr),
+            // Zero rows can only mean the idempotency conflict fired (the
+            // memo-retry path never reaches the database), i.e. a concurrent
+            // retry with the same key won the race. Return its row.
+            Ok(None) => {
+                let key = idempotency_key
+                    .expect("DO NOTHING only conflicts on the idempotency key");
+                return find_by_idempotency_key(db, merchant_id, key)
+                    .await?
+                    .ok_or(PaymentRequestError::Database(sqlx::Error::RowNotFound));
+            }
             Err(err) if is_memo_collision(&err) && attempt < MEMO_ATTEMPTS => {
                 tracing::warn!(attempt, "payment request memo collision; regenerating");
                 attempt += 1;
             }
-            other => return other.map_err(PaymentRequestError::from),
+            Err(err) => return Err(PaymentRequestError::from(err)),
         }
     }
+}
+
+/// The payment request a merchant previously created with this idempotency
+/// key, if any. Unknown keys answer `None`, never an error.
+pub async fn find_by_idempotency_key(
+    db: &PgPool,
+    merchant_id: Uuid,
+    idempotency_key: &str,
+) -> Result<Option<PaymentRequest>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequest>(&format!(
+        "SELECT {PR_COLS}
+           FROM payment_requests
+          WHERE merchant_id = $1 AND idempotency_key = $2"
+    ))
+    .bind(merchant_id)
+    .bind(idempotency_key)
+    .fetch_optional(db)
+    .await
 }
 
 /// Creates a payment request, routing it to the merchant's wallet that matches
@@ -225,6 +293,8 @@ pub async fn create_payment_request_for_network(
 /// need a wallet lookup per row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PaymentRequestWithWallet {
+    /// See [`crate::models::PaymentRequest::idempotency_key`].
+    pub idempotency_key: Option<String>,
     pub id: Uuid,
     pub merchant_id: Uuid,
     pub wallet_id: Uuid,
