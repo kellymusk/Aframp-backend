@@ -238,3 +238,45 @@ async fn suspend_and_unsuspend_merchant_insert_audit_rows() {
         assert_eq!(resource_id.as_deref(), Some(merchant_id.as_str()));
     }
 }
+
+/// Repeating suspend must keep the original `suspended_at`, and repeating
+/// unsuspend must leave the row untouched. Every call is still audited.
+#[tokio::test]
+async fn repeated_suspend_and_unsuspend_leave_merchant_unchanged() {
+    let (app, db) = app_and_db().await;
+    let (admin_token, admin_user_id) = promote_to_admin(&app, &db, "audit_repeat_admin").await;
+    let (_, merchant_id) = common::ensure_merchant(&app, "audit_repeat_target").await;
+    let before = audit_rows_for_admin(&db, &admin_user_id).await;
+
+    for verb in ["suspend", "unsuspend"] {
+        let path = format!("/admin/merchants/{merchant_id}/{verb}");
+        let (status, first) =
+            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
+        assert_eq!(status, StatusCode::OK, "{verb} failed: {first}");
+        assert_eq!(first["suspended_at"].is_string(), verb == "suspend");
+
+        let (status, second) =
+            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
+        assert_eq!(status, StatusCode::OK, "repeated {verb} failed: {second}");
+        // Whole-row comparison: covers `suspended_at` and `updated_at`.
+        assert_eq!(second, first, "repeated {verb} changed the merchant");
+    }
+
+    let after = audit_rows_for_admin(&db, &admin_user_id).await;
+    assert_eq!(after, before + 4, "every call should be audited");
+}
+
+/// The no-op fallback must not turn an unknown merchant into a success.
+#[tokio::test]
+async fn suspend_and_unsuspend_unknown_merchant_return_404() {
+    let (app, db) = app_and_db().await;
+    let (admin_token, _) = promote_to_admin(&app, &db, "audit_unknown_admin").await;
+
+    for verb in ["suspend", "unsuspend"] {
+        let path = format!("/admin/merchants/{}/{verb}", uuid::Uuid::new_v4());
+        let (status, body) =
+            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {body}");
+        assert_eq!(body["code"], "MERCHANT_NOT_FOUND");
+    }
+}
