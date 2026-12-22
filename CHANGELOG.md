@@ -17,6 +17,8 @@ headings.
 ## [Unreleased]
 
 ### Added
+- `GET /admin/payments/{id}`: read a single payment, including its `flagged`
+  status, without paging through `/admin/transactions` (#1674).
 - `GET /analytics/payments/summary`: confirmed payment count plus per-asset
   volume, count and per-day breakdown for a `from`/`to` window (#1593).
 - `payment_type` (`deposit` | `sweep`) on `GET /transactions` rows and as the

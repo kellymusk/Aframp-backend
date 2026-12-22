@@ -118,6 +118,21 @@ pub async fn transactions(
     Ok(Json(page))
 }
 
+/// `GET /admin/payments/{id}` — one payment, in the same shape as a
+/// `GET /admin/transactions` row.
+pub async fn payment(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminTransactionRow>> {
+    admin.require_financials()?;
+    let payment = admin::payment(&state.db, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found(ErrorCode::PaymentNotFound, "payment not found"))?;
+    Ok(Json(payment))
+}
+
 pub async fn withdrawals(
     State(state): State<AppState>,
     admin: AdminUser,

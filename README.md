@@ -406,6 +406,7 @@ Authenticated routes accept either the `aframp_session` HttpOnly cookie (set by 
 | `GET` | `/admin` | — | Static admin dashboard shell (see [Admin access](#admin-access) below) |
 | `GET` | `/admin/overview` | 🔒 admin | Counts + balances/status breakdowns across every merchant |
 | `GET` | `/admin/merchants`, `/admin/users`, `/admin/wallets`, `/admin/transactions`, `/admin/withdrawals`, `/admin/payment-requests` | 🔒 admin | System-wide list views (`?limit=`, default 100, max 500), each joined with owner/merchant context |
+| `GET` | `/admin/payments/{id}` | 🔒 admin | One payment by id, in the same shape as an `/admin/transactions` row (including `flagged`) |
 | `POST` | `/webhooks/termii` | 🔏 signed | Termii's SMS delivery-status callback — not for merchant/admin use, see [Termii webhook](#termii-webhook) below |
 | `POST` | `/webhooks` | ✅ | Register a URL to receive this merchant's outbound events. Body: `{ url }` (absolute `http`/`https`). `409` if already registered. See [Merchant webhooks](#merchant-webhooks) below |
 | `GET` | `/webhooks` | ✅ | List this merchant's registered webhook URLs |

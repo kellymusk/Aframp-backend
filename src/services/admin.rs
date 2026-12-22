@@ -6,6 +6,7 @@ use crate::models::{
     AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
     AdminWalletRow, AdminWithdrawalRow, AssetTotal, Merchant, StatusCount,
 };
+use crate::services::{payments, users};
 
 /// Admin dashboard aggregates.
 ///
@@ -245,6 +246,33 @@ pub async fn transactions(
     Ok(Page::new(rows, limit, |r| Cursor {
         created_at: r.created_at,
         id: r.id,
+    }))
+}
+
+/// One payment in the same shape as a [`transactions`] row, or `None` when no
+/// payment has this id.
+pub async fn payment(db: &PgPool, id: Uuid) -> Result<Option<AdminTransactionRow>, sqlx::Error> {
+    let Some(payment) = payments::payment_by_id(db, id).await? else {
+        return Ok(None);
+    };
+    // `payments.merchant_id` is a foreign key, so the merchant always exists.
+    let merchant = users::merchant_by_id(db, payment.merchant_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    Ok(Some(AdminTransactionRow {
+        id: payment.id,
+        merchant_id: payment.merchant_id,
+        merchant_name: merchant.name,
+        wallet_address: payment.wallet_address,
+        tx_hash: payment.tx_hash,
+        amount_stroops: payment.amount_stroops,
+        asset: payment.asset,
+        network: payment.network,
+        status: payment.status.to_string(),
+        confirmations: payment.confirmations,
+        created_at: payment.created_at,
+        updated_at: payment.updated_at,
+        flagged: payment.flagged,
     }))
 }
 

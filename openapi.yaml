@@ -1501,6 +1501,37 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /admin/payments/{id}:
+    get:
+      tags: [Admin]
+      summary: Read one payment
+      description: >
+        A single detected payment by id, in the same shape as a
+        GET /admin/transactions row, including its `flagged` status.
+      security:
+        - adminBearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      x-admin-roles: [super_admin, finance]
+      responses:
+        '200':
+          description: The payment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminTransactionRow' }
+        '400': { description: The id is not a valid UUID }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: PAYMENT_NOT_FOUND — no payment with this id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+
   /admin/withdrawals:
     get:
       tags: [Admin]
@@ -2022,6 +2053,7 @@ components:
             - USER_NOT_FOUND
             - MERCHANT_NOT_FOUND
             - WALLET_NOT_FOUND
+            - PAYMENT_NOT_FOUND
             - PAYMENT_REQUEST_NOT_FOUND
             - FORBIDDEN
             - OTP_INVALID
