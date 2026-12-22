@@ -44,6 +44,15 @@ Scaling out requires first moving Stellar polling to a singleton job and the
 rate limiter to a shared store (e.g. Redis) — don't raise `max_instances`
 before that.
 
+### Wallet polling memory
+
+The deposit worker reads pollable wallet cursors from PostgreSQL in bounded
+100-wallet batches. It finishes Horizon requests and cursor updates for one
+batch before reading the next, so the worker's address-list memory is O(100)
+instead of O(total wallets). Horizon request concurrency remains controlled by
+`POLL_CONCURRENCY`; increasing the wallet count therefore increases poll time,
+not the worker's peak address-list memory.
+
 ---
 
 ## 1. Cloudflare Containers
