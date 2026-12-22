@@ -17,6 +17,9 @@ headings.
 ## [Unreleased]
 
 ### Added
+- `scripts/check_column_constants.py`: checks the SQL column-list constants
+  against a migrated database and their row structs, with a proposal for typed
+  lists and a CI job (`docs/proposals/1678-typed-column-lists.md`).
 - `GET /analytics/payments/summary`: confirmed payment count plus per-asset
   volume, count and per-day breakdown for a `from`/`to` window (#1593).
 - `payment_type` (`deposit` | `sweep`) on `GET /transactions` rows and as the
