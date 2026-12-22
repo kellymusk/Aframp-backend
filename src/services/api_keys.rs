@@ -10,6 +10,7 @@
 
 use rand::RngCore;
 use sqlx::PgPool;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 use crate::auth::password;
@@ -75,6 +76,7 @@ pub async fn create(
     db: &PgPool,
     merchant_id: Uuid,
     environment: &str,
+    created_by_ip: Option<IpAddr>,
 ) -> Result<CreatedApiKey, ApiKeyError> {
     if environment != "test" && environment != "live" {
         return Err(ApiKeyError::InvalidEnvironment);
@@ -86,14 +88,15 @@ pub async fn create(
     let secret_hash = password::hash(&secret).map_err(|_| ApiKeyError::Hashing)?;
 
     let record = sqlx::query_as::<_, ApiKey>(
-        "INSERT INTO api_keys (merchant_id, key_prefix, secret_hash, environment)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id, merchant_id, key_prefix, environment, created_at, revoked_at",
+        "INSERT INTO api_keys (merchant_id, key_prefix, secret_hash, environment, created_by_ip)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, merchant_id, key_prefix, environment, created_at, created_by_ip, revoked_at",
     )
     .bind(merchant_id)
     .bind(&key_prefix)
     .bind(&secret_hash)
     .bind(environment)
+    .bind(created_by_ip)
     .fetch_one(db)
     .await?;
 
@@ -110,7 +113,7 @@ pub async fn create(
 #[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id))]
 pub async fn list_active(db: &PgPool, merchant_id: Uuid) -> Result<Vec<ApiKey>, sqlx::Error> {
     sqlx::query_as::<_, ApiKey>(
-        "SELECT id, merchant_id, key_prefix, environment, created_at, revoked_at
+        "SELECT id, merchant_id, key_prefix, environment, created_at, created_by_ip, revoked_at
            FROM api_keys
           WHERE merchant_id = $1 AND revoked_at IS NULL
           ORDER BY created_at DESC",
@@ -134,7 +137,7 @@ pub async fn revoke(
         "UPDATE api_keys
             SET revoked_at = now()
           WHERE id = $1 AND merchant_id = $2 AND revoked_at IS NULL
-          RETURNING id, merchant_id, key_prefix, environment, created_at, revoked_at",
+          RETURNING id, merchant_id, key_prefix, environment, created_at, created_by_ip, revoked_at",
     )
     .bind(id)
     .bind(merchant_id)
