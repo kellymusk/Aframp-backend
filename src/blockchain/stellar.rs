@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -80,6 +80,20 @@ const HORIZON_TIMEOUT: Duration = Duration::from_secs(15);
 /// Horizon requests in flight per poll cycle unless configured otherwise.
 const DEFAULT_POLL_CONCURRENCY: usize = 20;
 
+/// Wait applied to a Horizon 429 whose `Retry-After` is missing or unreadable.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Bounds on the wait taken from `Retry-After`. The floor stops `0` from
+/// becoming a hot retry loop; the ceiling matches Horizon's hourly quota
+/// window, so a bogus header can't stop deposit detection indefinitely.
+const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// Longest a single poll cycle sleeps for rate limiting, measured from the
+/// first time it has to wait. Wallets that would need longer are deferred to a
+/// later cycle, so deposits already fetched in this one are credited promptly.
+const MAX_INLINE_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+
 pub struct StellarListener {
     pub horizon_url: String,
     /// Shared client: pools connections across polls and applies the timeout.
@@ -89,6 +103,9 @@ pub struct StellarListener {
     unfunded_backoff: Mutex<HashMap<String, UnfundedState>>,
     /// Maximum Horizon requests in flight per poll cycle.
     poll_concurrency: usize,
+    /// Set by a 429: no Horizon request may start before this instant. Shared
+    /// by all wallets because Horizon limits per client IP, not per account.
+    rate_limited_until: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +131,7 @@ impl StellarListener {
             http,
             unfunded_backoff: Mutex::new(HashMap::new()),
             poll_concurrency: DEFAULT_POLL_CONCURRENCY,
+            rate_limited_until: Mutex::new(None),
         }
     }
 
@@ -162,6 +180,65 @@ impl StellarListener {
             tracing::debug!(%address, "wallet now funded — clearing backoff");
         }
     }
+
+    /// Hold back every Horizon request for `retry_after`. An earlier, longer
+    /// wait is never shortened.
+    fn record_rate_limited(&self, retry_after: Duration) {
+        let now = Instant::now();
+        let until = now + retry_after.clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER);
+        let mut current = self.rate_limited_until.lock().unwrap();
+        // Requests already in flight tend to be rejected together; warn once.
+        if current.is_none_or(|t| t <= now) {
+            tracing::warn!(
+                retry_after_secs = (until - now).as_secs(),
+                poll_concurrency = self.poll_concurrency,
+                "Horizon rate limit hit (429) — pausing requests; if this repeats, lower \
+                 STELLAR_POLL_CONCURRENCY or raise STELLAR_POLL_INTERVAL_SECS"
+            );
+        }
+        *current = (*current).max(Some(until));
+    }
+
+    /// Sleep until Horizon may be contacted again. Returns `false`, without
+    /// sleeping, if that is beyond this cycle's wait allowance.
+    /// `wait_limit` is shared by the cycle and set by its first wait.
+    async fn wait_for_rate_limit(&self, wait_limit: &OnceLock<Instant>) -> bool {
+        // Loop: another request may extend the pause while this one sleeps.
+        loop {
+            let until = *self.rate_limited_until.lock().unwrap();
+            let now = Instant::now();
+            let Some(until) = until.filter(|t| *t > now) else {
+                return true;
+            };
+            if until > *wait_limit.get_or_init(|| now + MAX_INLINE_RATE_LIMIT_WAIT) {
+                return false;
+            }
+            tokio::time::sleep(until - now).await;
+        }
+    }
+
+    /// Fetch one wallet, pausing and retrying on 429. Returns `None` once the
+    /// cycle's wait allowance is used up.
+    async fn fetch_with_rate_limit(
+        &self,
+        entry: &AddressCursor,
+        wait_limit: &OnceLock<Instant>,
+    ) -> Result<Option<FetchResult>, String> {
+        while self.wait_for_rate_limit(wait_limit).await {
+            let result = fetch_for_address(
+                &self.http,
+                &self.horizon_url,
+                &entry.address,
+                entry.cursor.as_deref(),
+            )
+            .await?;
+            match result {
+                FetchResult::RateLimited(retry_after) => self.record_rate_limited(retry_after),
+                other => return Ok(Some(other)),
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -199,6 +276,9 @@ impl BlockchainListener for StellarListener {
         addresses: &[AddressCursor],
     ) -> Result<Vec<AddressPollResult>, String> {
         use futures_util::stream::{self, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wait_limit = &OnceLock::new();
+        let deferred = &AtomicUsize::new(0);
         let results = stream::iter(addresses.iter().cloned())
             .map(|entry| async move {
                 let address = entry.address.as_str();
@@ -206,8 +286,8 @@ impl BlockchainListener for StellarListener {
                 if self.should_skip(address) {
                     return None;
                 }
-                match fetch_for_address(&self.http, &self.horizon_url, address, entry.cursor.as_deref()).await {
-                    Ok(FetchResult::Funded(deposits, next_cursor)) => {
+                match self.fetch_with_rate_limit(&entry, wait_limit).await {
+                    Ok(Some(FetchResult::Funded(deposits, next_cursor))) => {
                         self.clear_backoff(address);
                         Some(AddressPollResult {
                             address: entry.address.clone(),
@@ -215,8 +295,13 @@ impl BlockchainListener for StellarListener {
                             next_cursor: next_cursor.or_else(|| entry.cursor.clone()),
                         })
                     }
-                    Ok(FetchResult::Unfunded) => {
+                    Ok(Some(FetchResult::Unfunded)) => {
                         self.record_unfunded(address);
+                        None
+                    }
+                    Ok(Some(FetchResult::RateLimited(_)) | None) => {
+                        // Cursor untouched, so the next poll picks up here.
+                        deferred.fetch_add(1, Ordering::Relaxed);
                         None
                     }
                     Err(err) => {
@@ -231,6 +316,13 @@ impl BlockchainListener for StellarListener {
             .filter_map(|r| async move { r })
             .collect::<Vec<_>>()
             .await;
+        let deferred = deferred.load(Ordering::Relaxed);
+        if deferred > 0 {
+            tracing::warn!(
+                deferred,
+                "Horizon rate limit still active — wallets deferred to a later poll"
+            );
+        }
         Ok(results)
     }
 }
@@ -300,6 +392,30 @@ enum FetchResult {
     /// Deposits found, plus the paging token of the newest record seen.
     Funded(Vec<DetectedDeposit>, Option<String>),
     Unfunded,
+    /// 429: Horizon asked for this long a pause before any further request.
+    RateLimited(Duration),
+}
+
+/// Reads `Retry-After` in either form RFC 9110 allows: delay in seconds or an
+/// HTTP date. Falls back to [`DEFAULT_RETRY_AFTER`].
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    let Some(value) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return DEFAULT_RETRY_AFTER;
+    };
+    if let Ok(secs) = value.parse::<u64>() {
+        return Duration::from_secs(secs);
+    }
+    match chrono::DateTime::parse_from_rfc2822(value) {
+        // A date already in the past means the wait is over.
+        Ok(at) => (at.to_utc() - chrono::Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+        Err(_) => DEFAULT_RETRY_AFTER,
+    }
 }
 
 /// Polls Horizon's per-account payments feed for one wallet address and maps
@@ -341,6 +457,11 @@ async fn fetch_for_address(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         // Account has no ledger history yet (never funded) — nothing to detect.
         return Ok(FetchResult::Unfunded);
+    }
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(FetchResult::RateLimited(parse_retry_after(
+            response.headers(),
+        )));
     }
 
     let page: PaymentsPage = response
@@ -621,6 +742,141 @@ mod tests {
         let peak = maximum.load(Ordering::SeqCst);
         assert!(peak > 1, "fetches should overlap, peak was {peak}");
         assert!(peak <= 4, "concurrency limit exceeded: {peak}");
+    }
+
+    /// Mock Horizon that answers the first `reject` requests with a 429 and the
+    /// given `Retry-After`, then empty pages. Returns the arrival time of every
+    /// request.
+    async fn rate_limited_horizon(
+        reject: usize,
+        retry_after: &'static str,
+    ) -> (String, std::sync::Arc<Mutex<Vec<Instant>>>) {
+        use axum::response::IntoResponse;
+        let hits: std::sync::Arc<Mutex<Vec<Instant>>> = Default::default();
+        let seen = hits.clone();
+        let app = axum::Router::new().route(
+            "/accounts/{address}/payments",
+            axum::routing::get(move || {
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(Instant::now());
+                    seen.len()
+                };
+                async move {
+                    if n <= reject {
+                        return (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", retry_after)],
+                        )
+                            .into_response();
+                    }
+                    axum::Json(serde_json::json!({ "_embedded": { "records": [] } }))
+                        .into_response()
+                }
+            }),
+        );
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        (url, hits)
+    }
+
+    fn cursors(n: usize) -> Vec<AddressCursor> {
+        (0..n)
+            .map(|i| AddressCursor {
+                address: format!("GLIMITED{i}"),
+                cursor: Some("7".into()),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_429_pauses_every_wallet_for_retry_after_then_retries() {
+        let (url, hits) = rate_limited_horizon(1, "2").await;
+        let listener = StellarListener::new(url).with_concurrency(1);
+
+        let results = listener.fetch_deposits_since(&cursors(3)).await.unwrap();
+
+        assert_eq!(results.len(), 3, "the rejected wallet is retried, not lost");
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 4, "one rejected request plus one per wallet");
+        assert!(
+            hits[1] - hits[0] >= Duration::from_millis(1900),
+            "no request may be sent before Retry-After elapses"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_429s_share_one_pause() {
+        let (url, hits) = rate_limited_horizon(4, "1").await;
+        let listener = StellarListener::new(url).with_concurrency(4);
+
+        let results = listener.fetch_deposits_since(&cursors(8)).await.unwrap();
+
+        assert_eq!(results.len(), 8);
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 12);
+        assert!(hits[4] - hits[0] >= Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_defers_wallets_across_polls() {
+        let (url, hits) = rate_limited_horizon(usize::MAX, "600").await;
+        let listener = StellarListener::new(url).with_concurrency(1);
+        let started = Instant::now();
+
+        for _ in 0..2 {
+            let results = listener.fetch_deposits_since(&cursors(5)).await.unwrap();
+            assert!(results.is_empty(), "no result, so no cursor is advanced");
+        }
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "must not sleep 600s"
+        );
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            1,
+            "neither the rest of the cycle nor the next poll may contact Horizon"
+        );
+        assert!(
+            listener.skipped_addresses().is_empty(),
+            "a 429 is not an unfunded wallet"
+        );
+    }
+
+    #[test]
+    fn a_shorter_retry_after_does_not_shorten_the_pause() {
+        let listener = StellarListener::new("http://unused".into());
+        listener.record_rate_limited(Duration::from_secs(100));
+        let first = *listener.rate_limited_until.lock().unwrap();
+        listener.record_rate_limited(Duration::from_secs(5));
+        assert_eq!(*listener.rate_limited_until.lock().unwrap(), first);
+
+        // An absurd value is capped instead of overflowing `Instant`.
+        listener.record_rate_limited(Duration::from_secs(u64::MAX));
+        let until = listener.rate_limited_until.lock().unwrap().unwrap();
+        assert!(until <= Instant::now() + MAX_RETRY_AFTER);
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let parse = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            parse_retry_after(&headers)
+        };
+        assert_eq!(parse("17"), Duration::from_secs(17));
+        assert_eq!(parse("Wed, 21 Oct 2015 07:28:00 GMT"), Duration::ZERO);
+        let future = chrono::Utc::now() + chrono::Duration::seconds(90);
+        let wait = parse(&future.format("%a, %d %b %Y %H:%M:%S GMT").to_string());
+        assert!((85..=90).contains(&wait.as_secs()), "got {wait:?}");
+        assert_eq!(parse("soon"), DEFAULT_RETRY_AFTER);
+        assert_eq!(parse("-5"), DEFAULT_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after(&reqwest::header::HeaderMap::new()),
+            DEFAULT_RETRY_AFTER
+        );
     }
 
     /// #937 — the first poll reads from the account's oldest operation and
