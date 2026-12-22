@@ -580,6 +580,17 @@ Auth required. Active (non-revoked) keys for the merchant, newest first. Returns
 ### `DELETE /api-keys/{id}`
 Auth required. Stamps `revoked_at`; the key stops authenticating immediately. `404` if the id doesn't exist, belongs to another merchant, or was already revoked — the three are deliberately indistinguishable.
 
+### Outbound webhook delivery guarantee
+
+Aframp provides **at-least-once dispatch with database-backed deduplication**.
+Each logical event has an `event_id` (for `payment.confirmed`, the payment ID)
+and the unique `(webhook_id, event_type, event_id)` constraint means repeated
+worker polls create one delivery row and one delivery task. A process crash
+after the HTTP request but before the status update can still cause a retry;
+receivers must therefore remain idempotent and deduplicate using the event type
+and payment ID. Retries of one delivery use the same row and exponential
+backoff.
+
 ---
 
 ### `POST /wallet/create`

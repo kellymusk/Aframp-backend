@@ -312,6 +312,53 @@ async fn dispatch_delivers_signed_payment_confirmed_event() {
 }
 
 #[tokio::test]
+async fn dispatch_deduplicates_the_same_payment_event() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "webhook_dedup").await;
+    let (url, received) = receiver(0).await;
+    send(
+        app.clone(),
+        "POST",
+        "/webhooks",
+        Some(&token),
+        Some(json!({ "url": url })),
+    )
+    .await;
+    let payload = json!({
+        "type": merchant_webhooks::PAYMENT_CONFIRMED,
+        "data": { "payment_id": "payment-dedup-fixture" }
+    });
+
+    let first = merchant_webhooks::dispatch(
+        &state.db,
+        &reqwest::Client::new(),
+        state.webhook_secret.as_str(),
+        merchant_id.parse().unwrap(),
+        merchant_webhooks::PAYMENT_CONFIRMED,
+        &payload,
+        fast_retries(2),
+    )
+    .await
+    .unwrap();
+    let second = merchant_webhooks::dispatch(
+        &state.db,
+        &reqwest::Client::new(),
+        state.webhook_secret.as_str(),
+        merchant_id.parse().unwrap(),
+        merchant_webhooks::PAYMENT_CONFIRMED,
+        &payload,
+        fast_retries(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(second.is_empty(), "the same payment must have one delivery row");
+    assert_eq!(wait_for_delivery(&state.db, first[0]).await.0, "delivered");
+    assert_eq!(received.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn dispatch_retries_until_the_receiver_succeeds() {
     let state = state().await;
     let app = aframp::router(state.clone());
