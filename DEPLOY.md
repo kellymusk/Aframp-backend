@@ -257,3 +257,14 @@ Replace `$HOST` with the Worker URL (or `https://pay.example.com/api` behind Cad
 9. **End to end** — sign up a test merchant, create a wallet, send a small
    payment to it, and confirm `GET /balance` reflects it after
    `STELLAR_MIN_CONFIRMATIONS` ledgers.
+
+### Paystack account verification cache
+
+Successful bank-account name lookups are cached in the API process for 10
+minutes to avoid repeating Paystack resolution calls during repeated withdrawal
+attempts. The cache is intentionally process-local: it is not shared between
+workers, containers, or deployments, and it is empty after a restart. Treat it
+as a performance optimization only; correctness never depends on a cache hit.
+For multi-instance deployments, each instance may therefore perform its own
+resolution request. A shared Redis or database-backed cache can be introduced
+later if that provider traffic becomes material.
