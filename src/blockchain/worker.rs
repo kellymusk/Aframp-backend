@@ -351,11 +351,13 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
         if let Some(request) = pending {
             if same_asset(&request.asset, &d.asset) {
-                let status = UpdatePaymentStatus {
-                    id: request.id,
-                    status: "paid".to_string(),
-                };
-                payment_requests::update_status(db, &status)
+                payment_requests::mark_paid(db, request.id, payment.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sqlx::query("UPDATE payments SET payment_request_id = $2, updated_at = now() WHERE id = $1")
+                    .bind(payment.id)
+                    .bind(request.id)
+                    .execute(db)
                     .await
                     .map_err(|e| e.to_string())?;
             }

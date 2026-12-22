@@ -352,6 +352,20 @@ pub async fn find_pending_by_wallet_and_memo(
     .fetch_optional(db)
     .await
 }
+
+/// Marks a pending request as paid and records the payment that fulfilled it.
+pub async fn mark_paid(db: &PgPool, request_id: Uuid, payment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE payment_requests
+            SET status = 'paid', payment_id = $2, updated_at = now()
+          WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(request_id)
+    .bind(payment_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
          
 
 /* … truncated 6774 chars — edit only what you need near the top … */
