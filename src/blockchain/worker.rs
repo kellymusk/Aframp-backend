@@ -21,9 +21,21 @@ pub async fn run(
 ) {
     let listener = StellarListener::new(horizon_url).with_concurrency(poll_concurrency);
 
+    let period = Duration::from_secs(poll_interval_secs);
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     // A poll in progress always runs to completion; shutdown is only observed
-    // between polls, so a deposit is never left half-processed.
+    // between polls, so a deposit is never left half-processed. Using a ticker
+    // keeps poll duration from accumulating on top of the configured period.
     while !*shutdown.borrow() {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = shutdown.changed() => continue,
+        }
+        if *shutdown.borrow() {
+            break;
+        }
         let started = std::time::Instant::now();
         let span = tracing::info_span!(
             "stellar_deposit_poll",
@@ -45,9 +57,9 @@ pub async fn run(
         if let Err(err) = result {
             tracing::warn!(error = %err, "deposit poll failed");
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(poll_interval_secs)) => {}
-            _ = shutdown.changed() => {}
+        if started.elapsed() > period {
+            tracing::warn!(elapsed_ms = started.elapsed().as_millis(), interval_secs = poll_interval_secs,
+                "deposit poll took longer than the configured interval");
         }
     }
     tracing::info!("deposit worker stopped");
