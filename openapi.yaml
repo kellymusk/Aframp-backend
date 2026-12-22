@@ -669,7 +669,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [data, next_cursor]
+                required: [data, next_cursor, has_more, total_count]
                 properties:
                   data:
                     type: array
@@ -678,6 +678,8 @@ paths:
                     type: string
                     nullable: true
                     description: Pass as `cursor` to fetch the next page; null on the last page.
+                  has_more: { type: boolean }
+                  total_count: { type: integer, format: int64, nullable: true }
         '304':
           description: Not Modified — client's cached copy is still current
         '400': { $ref: '#/components/responses/BadRequest' }
