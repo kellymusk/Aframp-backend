@@ -93,3 +93,29 @@ And if the post-Paystack write itself fails:
 - **Option A** would avoid the phantom debit window but creates the opposite,
   worse risk: Paystack initiates a real bank transfer and then the local write
   fails — money has left the platform with no record.
+
+## Failure modes and operator response
+
+The implementation and the [manual reconciliation runbook](../manual-reconciliation-runbook.md)
+distinguish these three boundaries:
+
+1. **Pre-commit failure:** bank-account validation, amount validation, or the
+   guarded balance update fails before the database transaction commits. No
+   withdrawal row or debit should exist. Return the validation/insufficient
+   balance error and ask the merchant to correct the request; there is nothing
+   to reconcile with Paystack.
+2. **Post-commit Paystack failure:** the `pending` withdrawal and debit are
+   durable, but Paystack rejects, times out, or reports a failed/reversed
+   transfer. The compensating transaction marks the row `failed` and refunds
+   the balance atomically. Operators should confirm the provider status before
+   taking any manual action and must not apply a second refund.
+3. **Post-payout record failure:** Paystack accepted the payout, but recording
+   the provider reference/status failed after the local commit. The row remains
+   `pending` without a provider reference and the merchant must **not** be
+   refunded. Follow the runbook to query Paystack, attach the transfer code to
+   the pending row, and let the normal webhook/status path settle it. Record
+   the incident and the transfer reference for audit.
+
+The runbook is the operational source of truth for the SQL guard and provider
+lookup steps; this ADR records why those actions are safe and which boundary
+they address.
