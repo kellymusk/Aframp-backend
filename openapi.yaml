@@ -1815,6 +1815,7 @@ paths:
     post:
       tags: [Admin]
       summary: Suspend a merchant (blocks login, payment requests and withdrawals)
+      description: Idempotent. An already-suspended merchant is returned unchanged, keeping its original `suspended_at`.
       parameters:
         - name: id
           in: path
@@ -1834,6 +1835,7 @@ paths:
     post:
       tags: [Admin]
       summary: Lift a merchant suspension
+      description: Idempotent. A merchant that is not suspended is returned unchanged.
       parameters:
         - name: id
           in: path

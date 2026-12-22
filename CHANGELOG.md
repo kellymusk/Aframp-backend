@@ -82,6 +82,11 @@ headings.
   requests via Stellar transaction memo (Horizon queried with
   `join=transactions`) instead of amount alone.
 
+### Fixed
+- `POST /admin/merchants/{id}/suspend` on an already-suspended merchant no
+  longer overwrites the original `suspended_at`. Unsuspending a merchant that
+  isn't suspended is likewise a no-op.
+
 ---
 
 ## OTP Rollout — Breaking change (2024, exact date TBD)

@@ -301,38 +301,52 @@ pub async fn payment_requests(
     }))
 }
 
-/// Suspend a merchant account. Returns the updated [`Merchant`] row, or
-/// `None` if no merchant with `merchant_id` exists.
+/// Suspend a merchant account. Returns the [`Merchant`] row, or `None` if no
+/// merchant with `merchant_id` exists.
+///
+/// Idempotent: an already-suspended merchant is returned unchanged, keeping
+/// the original `suspended_at`. The guard sits in the `WHERE` clause so
+/// concurrent calls can't overwrite it, and so the `updated_at` trigger
+/// doesn't fire for a no-op.
 pub async fn suspend_merchant(
     db: &PgPool,
     merchant_id: Uuid,
 ) -> Result<Option<Merchant>, sqlx::Error> {
-    sqlx::query_as::<_, Merchant>(
+    let updated = sqlx::query_as::<_, Merchant>(
         "UPDATE merchants
             SET suspended_at = now()
-          WHERE id = $1
+          WHERE id = $1 AND suspended_at IS NULL
           RETURNING id, user_id, name, suspended_at, created_at, updated_at",
     )
     .bind(merchant_id)
     .fetch_optional(db)
-    .await
+    .await?;
+    match updated {
+        Some(merchant) => Ok(Some(merchant)),
+        None => crate::services::users::merchant_by_id(db, merchant_id).await,
+    }
 }
 
-/// Unsuspend (reinstate) a merchant account. Returns the updated [`Merchant`]
-/// row, or `None` if no merchant with `merchant_id` exists.
+/// Unsuspend (reinstate) a merchant account. Returns the [`Merchant`] row, or
+/// `None` if no merchant with `merchant_id` exists. Idempotent: a merchant
+/// that isn't suspended is returned unchanged.
 pub async fn unsuspend_merchant(
     db: &PgPool,
     merchant_id: Uuid,
 ) -> Result<Option<Merchant>, sqlx::Error> {
-    sqlx::query_as::<_, Merchant>(
+    let updated = sqlx::query_as::<_, Merchant>(
         "UPDATE merchants
             SET suspended_at = NULL
-          WHERE id = $1
+          WHERE id = $1 AND suspended_at IS NOT NULL
           RETURNING id, user_id, name, suspended_at, created_at, updated_at",
     )
     .bind(merchant_id)
     .fetch_optional(db)
-    .await
+    .await?;
+    match updated {
+        Some(merchant) => Ok(Some(merchant)),
+        None => crate::services::users::merchant_by_id(db, merchant_id).await,
+    }
 }
 
 /// Admin operation: clear a user's account lockout immediately.
