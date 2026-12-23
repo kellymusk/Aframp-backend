@@ -13,6 +13,17 @@ pub const WINDOW_SECS: i64 = 15 * 60;
 /// Attempts allowed per client IP per window.
 pub const IP_LIMIT: i32 = 20;
 
+/// Retention period for `login_attempts` rows: a row is kept for exactly one
+/// counting window after its `window_start`. Once the window has elapsed the
+/// row carries no information (the next `hit` for that key would reset it to
+/// 1 anyway), so deleting it is behaviour-preserving. Without this purge the
+/// table would grow by one row per distinct client IP that ever attempted a
+/// login, which is a disk-exhaustion vector for a public endpoint.
+pub const RETENTION_SECS: i64 = WINDOW_SECS;
+
+/// How often the background purge task runs (see [`spawn_purge_task`]).
+pub const PURGE_INTERVAL_SECS: u64 = 5 * 60;
+
 /// Counts one attempt against `key`. Returns `Some(retry_after_secs)` once the
 /// attempt pushes the key over `limit` for the current window.
 ///
@@ -57,6 +68,43 @@ pub async fn reset(db: &PgPool, key: &str) -> Result<(), sqlx::Error> {
     .map(|_| ())
 }
 
+/// Deletes every counter whose window started more than [`RETENTION_SECS`]
+/// ago. Returns the number of rows removed.
+pub async fn purge_expired(db: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM login_attempts
+          WHERE window_start <= now() - $1 * interval '1 second'",
+    )
+    .bind(RETENTION_SECS as f64)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Spawns a background task that calls [`purge_expired`] every
+/// [`PURGE_INTERVAL_SECS`]. Failures are logged and retried on the next tick;
+/// they never take the service down. Must be called from within a Tokio
+/// runtime.
+pub fn spawn_purge_task(db: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(PURGE_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match purge_expired(&db).await {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::debug!(removed, "purged expired login rate-limit counters")
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to purge expired login rate-limit counters")
+                }
+            }
+        }
+    })
+}
+
 pub fn ip_key(ip: std::net::IpAddr) -> String {
     format!("ip:{ip}")
 }
@@ -64,6 +112,74 @@ pub fn ip_key(ip: std::net::IpAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// Integration tests need a real database; they are skipped (pass
+    /// trivially) when `DATABASE_URL` is not set.
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .ok()
+    }
+
+    async fn insert_counter(db: &PgPool, key: &str, age_secs: i64) {
+        sqlx::query(
+            "INSERT INTO login_attempts (key, window_start, attempts)
+             VALUES ($1, now() - $2 * interval '1 second', 3)
+             ON CONFLICT (key) DO UPDATE SET window_start = EXCLUDED.window_start",
+        )
+        .bind(key)
+        .bind(age_secs as f64)
+        .execute(db)
+        .await
+        .expect("insert login_attempts row");
+    }
+
+    async fn counter_exists(db: &PgPool, key: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM login_attempts WHERE key = $1)")
+            .bind(key)
+            .fetch_one(db)
+            .await
+            .expect("check login_attempts row")
+    }
+
+    #[tokio::test]
+    async fn purge_expired_removes_only_elapsed_windows() {
+        let Some(db) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4();
+        let expired = format!("ip:purge-expired-{suffix}");
+        let live = format!("ip:purge-live-{suffix}");
+
+        insert_counter(&db, &expired, RETENTION_SECS + 60).await;
+        insert_counter(&db, &live, 30).await;
+
+        purge_expired(&db).await.expect("purge");
+
+        assert!(
+            !counter_exists(&db, &expired).await,
+            "counter older than the retention period must be purged"
+        );
+        assert!(
+            counter_exists(&db, &live).await,
+            "counter inside the current window must be kept"
+        );
+
+        let _ = sqlx::query("DELETE FROM login_attempts WHERE key = $1")
+            .bind(&live)
+            .execute(&db)
+            .await;
+    }
+
+    #[test]
+    fn retention_covers_a_full_window() {
+        // Purging a row any earlier would reset an attacker's counter mid-window.
+        assert!(RETENTION_SECS >= WINDOW_SECS);
+    }
 
     /// The rate-limit threshold must be identical whether the email exists or
     /// not: `hit` only sees the IP key, so accounting cannot diverge based on
