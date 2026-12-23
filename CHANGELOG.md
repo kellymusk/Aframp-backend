@@ -24,6 +24,9 @@ headings.
 ## [Unreleased]
 
 ### Added
+- `scripts/check_column_constants.py`: checks the SQL column-list constants
+  against a migrated database and their row structs, with a proposal for typed
+  lists and a CI job (`docs/proposals/1678-typed-column-lists.md`).
 - Changelog format guide (`docs/CHANGELOG_TEMPLATE.md`) and a format check,
   `scripts/check_changelog.py` (#1616).
 - ADR-005 documenting the account-deletion flow, including removal of the
