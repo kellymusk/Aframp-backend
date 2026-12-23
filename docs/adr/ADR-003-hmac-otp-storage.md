@@ -188,6 +188,95 @@ as open items below.
 
 ---
 
+## Security Model
+
+Everything in this section is read from the constants in `src/services/otp.rs`
+and `src/services/login_rate_limit.rs`. It is the one place to check before
+changing any of them.
+
+### Parameters
+
+| Parameter | Value | Defined in | What it bounds |
+| --- | --- | --- | --- |
+| Code length | 6 decimal digits (`CODE_DIGITS`) | `otp.rs` | Size of the space a guess is drawn from |
+| Keyspace | 1,000,000 (`CODE_KEYSpace`) | `otp.rs` | Odds of one guess: 1 in 1,000,000 |
+| Lockout | 5 wrong guesses per challenge (`MAX_ATTEMPTS`) | `otp.rs` | Guesses per code. After the 5th, `verify` returns `Locked` |
+| TTL | 600 s (`CODE_TTL_SECS`) | `otp.rs` | How long a code can be used |
+| Resend cooldown | 60 s (`RESEND_COOLDOWN_SECS`) | `otp.rs` | How often a code is rotated; a rotation resets the attempt counter to 0 |
+| New-challenge cap | 5 per phone and purpose per hour (`MAX_SENDS_PER_HOUR`) | `otp.rs` | Brand-new challenge rows only. Rotating an existing live challenge does not count |
+| IP rate limit | 20 attempts per client IP per 900 s (`IP_LIMIT`, `WINDOW_SECS`) | `login_rate_limit.rs` | `POST /login` only |
+
+`POST /verify-otp` has **no per-IP limit**. The only thing limiting guesses
+against a challenge is `MAX_ATTEMPTS`. The IP rate limit sits in front of
+`/login`, where it limits how many login challenges one address can trigger.
+
+### Brute-force probability per challenge
+
+An attacker who knows a `challenge_id` (they are public UUIDs) gets
+`MAX_ATTEMPTS` guesses at one uniformly random code:
+
+```
+p = MAX_ATTEMPTS / 10^CODE_DIGITS = 5 / 1,000,000 = 5e-6 = 0.0005%
+```
+
+The accepted ceiling is **0.001%**, held in `ACCEPTABLE_PER_CHALLENGE_SUCCESS_PCT`
+in `otp.rs`, so the current design has 2x headroom. That constant is
+documentation only: nothing in the code or the test suite asserts it. (The
+`brute_force_probability_is_bounded` test named elsewhere in the ADRs does not
+exist in the repository.) Treat this table as the check until a test does.
+
+### How relaxing each parameter changes it
+
+Each row changes one parameter and keeps the others at their current value.
+
+| Change | New `p` per challenge | Against the 0.001% ceiling |
+| --- | --- | --- |
+| Current: 6 digits, 5 attempts | 0.0005% | Within, 2x headroom |
+| `MAX_ATTEMPTS` 5 to 10 | 0.001% | At the ceiling, no headroom |
+| `MAX_ATTEMPTS` 5 to 20 | 0.002% | Breached |
+| `MAX_ATTEMPTS` 5 to 3 | 0.0003% | Within |
+| 6 to 5 digits | 0.005% | Breached, 5x over |
+| 6 to 4 digits | 0.05% | Breached, 50x over |
+| 6 to 8 digits | 0.000005% | Within, 200x headroom |
+| `CODE_TTL_SECS` 600 to 3600 | 0.0005% (unchanged) | Within |
+| Remove the IP rate limit | 0.0005% (unchanged) | Within, but see the aggregate table |
+
+`CODE_TTL_SECS` does not change `p`, because the attempt cap runs out long
+before the clock does. A longer TTL widens the window in which an intercepted
+or shoulder-surfed code is still good, and the window in which the 5 guesses
+can be spread out. The IP rate limit also leaves `p` alone and acts on the
+number of challenges an attacker can attack.
+
+### Aggregate exposure
+
+`p` is per code. What an attacker can reach in an hour is `n` codes at about
+`n x p`, so the controls that cap `n` are the ones that matter:
+
+| Scenario (one phone and purpose, one hour) | `n` | Success probability |
+| --- | --- | --- |
+| One challenge, never rotated | 1 | 0.0005% |
+| Rotated at every cooldown (`3600 / RESEND_COOLDOWN_SECS`) | 60 | about 0.03% |
+| Cooldown relaxed 60 s to 30 s | 120 | about 0.06% |
+| `/login` from one IP at `IP_LIMIT` (`4 x 20` attempts per hour) | up to 80 | about 0.04% |
+
+The rotation row follows from `upsert_challenge`: after the cooldown an existing
+challenge gets a new code and `attempts = 0`, and `MAX_SENDS_PER_HOUR` is only
+checked when a new row would be created. So the 0.001% ceiling holds per code,
+not per phone per hour. If the ceiling is meant to hold per hour, the resend
+cooldown or the attempt reset is the parameter to change, not the digit count.
+
+### Rules for changing a parameter
+
+1. Recompute `p = MAX_ATTEMPTS / 10^CODE_DIGITS` and compare it with
+   `ACCEPTABLE_PER_CHALLENGE_SUCCESS_PCT`. If it is breached, either lower the
+   attempts, add digits, or raise the ceiling in this ADR with a reason.
+2. Changing `RESEND_COOLDOWN_SECS`, `MAX_SENDS_PER_HOUR` or `IP_LIMIT` changes
+   the aggregate table, not `p`. Update the table.
+3. Offline attacks are out of scope here; they are covered by the HMAC storage
+   above and the threat model table.
+
+---
+
 ## Consequences
 
 **Positive:**
