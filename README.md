@@ -206,6 +206,7 @@ Fill in `.env`:
 | `STELLAR_SYSTEM_WALLET_ADDRESS` | yes | — | Reserved for a future platform settlement/sweep wallet. Validated at startup but not used by deposit detection today (see [Status](#status-real-progress-not-aspiration)) |
 | `STELLAR_HORIZON_URL` | no | `https://horizon-testnet.stellar.org` | Horizon endpoint to poll |
 | `STELLAR_POLL_INTERVAL_SECS` | no | `60` | How often the deposit-detection worker polls Horizon, per wallet |
+| `STELLAR_POLL_CONCURRENCY` | no | `50` | Max Horizon requests the deposit worker keeps in flight per poll cycle. See [Tuning `STELLAR_POLL_CONCURRENCY`](#tuning-stellar_poll_concurrency) |
 | `STELLAR_MIN_CONFIRMATIONS` | no | `1` | Poll passes a deposit must be seen in before it moves from `pending` to `available` (`verified` → `confirmed`) |
 | `CNGNX_ISSUER_ADDRESS` | no | — | Stellar account ID (`G...`) that issues cNGN. Source it from the cNGN issuer's own `stellar.toml` / the Stellar Asset List entry for cNGN — never guess it. When set, cNGN payment requests get a `sep7_uri` with `asset_code=cNGN&asset_issuer=...`; when unset, their `sep7_uri` is `null`. Startup fails if the value isn't a valid account ID |
 | `PAYSTACK_SECRET_KEY` | yes | — | Paystack Dashboard → Settings → API Keys & Webhooks. `sk_test_...` for dev, `sk_live_...` only once the business is verified/activated for Transfers (see `PRD.md` §9.1) |
@@ -216,6 +217,29 @@ Fill in `.env`:
 | `CORS_ALLOWED_ORIGINS` | **required in production** | — | Comma-separated browser origins allowed to call the API (e.g. `https://app.example.com`). Never mirrored back — an unlisted origin fails preflight. If unset, the server logs a warning and allows no browser origins. Each entry is validated at startup (scheme `http`/`https`, host required, no path/query, no `*` wildcard) — the app refuses to start rather than accept a malformed origin |
 | `COOKIE_SECURE` | no | `true` | Whether the session cookie carries `Secure`. Leave on: browsers treat `localhost` as a secure context, so the default works in dev too. Only turn it off for a non-localhost plain-HTTP setup, which you should not have |
 | `COOKIE_SAME_SITE` | no | `lax` | `lax` or `none`. `none` (which forces `Secure`) is only for a frontend on a different origin, and lets the session ride cross-site requests — prefer serving the frontend same-origin |
+
+### Tuning `STELLAR_POLL_CONCURRENCY`
+
+The deposit worker polls Horizon once per merchant wallet each cycle, with at
+most `STELLAR_POLL_CONCURRENCY` requests in flight. The Horizon part of a cycle
+takes roughly `ceil(wallets / concurrency) × Horizon latency`. Each new deposit
+then adds its own database work. Keep the whole cycle well under
+`STELLAR_POLL_INTERVAL_SECS`, or the worker falls behind and merchants are
+credited late.
+
+| Horizon deployment | Suggested value | 500 wallets at ~200 ms/call |
+|--------------------|-----------------|-----------------------------|
+| Public Horizon (mainnet) | `10` | ~10 s |
+| Horizon testnet | `25` | ~4 s |
+| Self-hosted Horizon | `50` (default) or more | ~2 s |
+
+- **Seeing `429` from Horizon?** Lower the value; you are over the node's rate limit.
+- **Cycles getting close to the interval?** Raise the value if Horizon allows it, or
+  raise `STELLAR_POLL_INTERVAL_SECS`.
+- The value must be a positive integer; `0` or a typo stops startup.
+- The 500-wallet load test (`tests/deposit_polling_worker_load.rs`, #1602)
+  holds a poll cycle under `POLL_CYCLE_MAX_SECS` (default 30 s). Results and
+  steps to reproduce are in `docs/benchmarks/1602-deposit-poll-500-wallets.md`.
 
 ### Rotating `WALLET_ENCRYPTION_KEY`
 
@@ -406,6 +430,7 @@ Authenticated routes accept either the `aframp_session` HttpOnly cookie (set by 
 | `GET` | `/admin` | — | Static admin dashboard shell (see [Admin access](#admin-access) below) |
 | `GET` | `/admin/overview` | 🔒 admin | Counts + balances/status breakdowns across every merchant |
 | `GET` | `/admin/merchants`, `/admin/users`, `/admin/wallets`, `/admin/transactions`, `/admin/withdrawals`, `/admin/payment-requests` | 🔒 admin | System-wide list views (`?limit=`, default 100, max 500), each joined with owner/merchant context |
+| `GET` | `/admin/payments/{id}` | 🔒 admin | One payment by id, in the same shape as an `/admin/transactions` row (including `flagged`) |
 | `POST` | `/webhooks/termii` | 🔏 signed | Termii's SMS delivery-status callback — not for merchant/admin use, see [Termii webhook](#termii-webhook) below |
 | `POST` | `/webhooks` | ✅ | Register a URL to receive this merchant's outbound events. Body: `{ url }` (absolute `http`/`https`). `409` if already registered. See [Merchant webhooks](#merchant-webhooks) below |
 | `GET` | `/webhooks` | ✅ | List this merchant's registered webhook URLs |

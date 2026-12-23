@@ -42,9 +42,17 @@ const PR_WALLET_COLS: &str = "pr.id, pr.merchant_id, pr.wallet_id, pr.amount_str
                               pr.status, pr.payment_id, pr.expires_at, pr.cancelled_at, pr.created_at,
                               pr.updated_at, pr.description, pr.idempotency_key, w.address, w.network";
 
+/// Message returned for a zero or negative `amount_stroops`. Shared by the
+/// service-layer [`PaymentRequestError::InvalidAmount`] and the API error
+/// mapping so both layers report exactly the same text.
+pub const AMOUNT_NOT_POSITIVE_MSG: &str = "amount_stroops must be greater than 0";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentRequestError {
-    #[error("amount_stroops must be positive")]
+    /// Structured validation failure: `amount_stroops <= 0`. Returned instead
+    /// of panicking so callers that bypass the API layer (test helpers,
+    /// background jobs) still get a recoverable error.
+    #[error("{}", AMOUNT_NOT_POSITIVE_MSG)]
     InvalidAmount,
     #[error("amount_stroops must be a whole number of the asset's smallest unit (cNGN: {0} stroops per kobo)")]
     InvalidPrecision(i64),
@@ -65,6 +73,9 @@ pub fn normalise_asset(asset: &str) -> String {
         "XLM".to_string()
     } else {
         asset.to_string()
+    }
+}
+
 /// Returns the smallest-unit size in stroops for an asset, or `None` when the
 /// asset has no sub-stroop precision constraint (e.g. XLM, 7 decimal places).
 fn smallest_unit_stroops(asset: &str) -> Option<i64> {
@@ -177,6 +188,8 @@ pub async fn create_payment_request_idempotent(
             return Ok(existing);
         }
     }
+    // Enforced here, not only at the API layer: a zero or negative amount
+    // would create a request that any deposit over-satisfies.
     if amount_stroops <= 0 {
         return Err(PaymentRequestError::InvalidAmount);
     }
@@ -354,6 +367,7 @@ fn escape_like(term: &str) -> String {
 /// `(created_at, id)` DESC so concurrent inserts can't shift rows across
 /// pages the way an OFFSET-based scan can. `status` filters on the status the
 /// API reports (see [`effective_status`]), so `expired` and `cancelled` match
+/// requests whose stored row still says `pending`.
 /// requests whose stored row still says `pending`. `description` is a
 /// case-insensitive prefix match (e.g. an order number), with `LIKE`
 /// wildcards in the term matched literally.
@@ -365,6 +379,7 @@ pub async fn payment_requests_by_merchant_cursor(
     cursor: Option<crate::pagination::Cursor>,
     include_cancelled: bool,
     status: Option<&str>,
+) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
     description: Option<&str>,
 ) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
     let description_pattern = description.map(|d| format!("{}%", escape_like(d)));
@@ -379,6 +394,8 @@ pub async fn payment_requests_by_merchant_cursor(
                  CASE WHEN pr.cancelled_at IS NOT NULL THEN 'cancelled'
                       WHEN pr.status = 'pending' AND pr.expires_at < now() THEN 'expired'
                       ELSE pr.status END = $5)
+          ORDER BY pr.created_at DESC, pr.id DESC
+          LIMIT $6"
             AND ($6::text IS NULL OR pr.description ILIKE $6 ESCAPE '\\')
           ORDER BY pr.created_at DESC, pr.id DESC
           LIMIT $7"
@@ -391,6 +408,122 @@ pub async fn payment_requests_by_merchant_cursor(
     .bind(description_pattern)
     .bind(limit + 1)
     .fetch_all(db)
+    .await
+}
+
+/// Cheap fingerprint of a merchant's payment requests, used to build the
+/// `GET /payment-requests` ETag without loading or serialising any rows (see
+/// `docs/proposals/1446-cheap-etag-payment-requests.md`).
+///
+/// * `max_updated_at` changes whenever a row is created or mutated (every
+///   write path bumps `updated_at`).
+/// * `max_cancelled_at` also catches a cancel, in case a write path forgets
+///   to bump `updated_at`.
+/// * `total` catches hard deletes by the cleanup job.
+/// * `lapsed` counts pending rows whose expiry has passed: expiry is a
+///   read-time state (see [`effective_status`]), so a request going stale
+///   changes the response without touching the row.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ListFingerprint {
+    pub max_updated_at: Option<DateTime<Utc>>,
+    pub max_cancelled_at: Option<DateTime<Utc>>,
+    pub total: i64,
+    pub lapsed: i64,
+}
+
+#[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id))]
+pub async fn list_fingerprint(
+    db: &PgPool,
+    merchant_id: Uuid,
+) -> Result<ListFingerprint, sqlx::Error> {
+    sqlx::query_as::<_, ListFingerprint>(
+        "SELECT MAX(updated_at)   AS max_updated_at,
+                MAX(cancelled_at) AS max_cancelled_at,
+                COUNT(*)          AS total,
+                COUNT(*) FILTER (WHERE status = 'pending'
+                                   AND cancelled_at IS NULL
+                                   AND expires_at < now()) AS lapsed
+           FROM payment_requests
+          WHERE merchant_id = $1",
+    )
+    .bind(merchant_id)
+    .fetch_one(db)
+    .await
+}
+
+#[tracing::instrument(skip_all, err, fields(payment_request_id = %id))]
+pub async fn payment_request_by_id(
+    db: &PgPool,
+    id: Uuid,
+) -> Result<Option<PaymentRequest>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequest>(&format!(
+        "SELECT {PR_COLS} FROM payment_requests WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExpireError {
+    #[error("payment request not found")]
+    NotFound,
+    #[error("only a pending payment request can be expired")]
+    NotPending,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Ends a pending request now, merchant-scoped — e.g. the customer abandoned
+/// the session and the merchant wants a fresh QR without waiting out the TTL.
+/// Expiry stays a read-time state (see [`effective_status`]); this just moves
+/// `expires_at` to now, so the row reads `expired` from here on and can no
+/// longer be matched by a late deposit.
+pub async fn expire(
+    db: &PgPool,
+    id: Uuid,
+    merchant_id: Uuid,
+) -> Result<PaymentRequest, ExpireError> {
+    let updated = sqlx::query_as::<_, PaymentRequest>(&format!(
+        "UPDATE payment_requests
+            SET expires_at = now(), updated_at = now()
+          WHERE id = $1 AND merchant_id = $2
+            AND status = 'pending' AND expires_at > now() AND cancelled_at IS NULL
+      RETURNING {PR_COLS}"
+    ))
+    .bind(id)
+    .bind(merchant_id)
+    .fetch_optional(db)
+    .await?;
+    if let Some(pr) = updated {
+        return Ok(pr);
+    }
+    // Distinguish "not yours / missing" from "not pending" for the caller.
+    match payment_request_by_id(db, id).await? {
+        Some(pr) if pr.merchant_id == merchant_id => Err(ExpireError::NotPending),
+        _ => Err(ExpireError::NotFound),
+    }
+}
+
+/// Soft-delete: sets `cancelled_at` for a request owned by `merchant_id`.
+/// Returns the updated row, or `None` if it does not exist / is not owned /
+/// was already cancelled.
+pub async fn cancel_payment_request(
+    db: &PgPool,
+    id: Uuid,
+    merchant_id: Uuid,
+) -> Result<Option<PaymentRequest>, sqlx::Error> {
+    sqlx::query_as::<_, PaymentRequest>(&format!(
+        "UPDATE payment_requests
+            SET cancelled_at = now(), updated_at = now()
+          WHERE id = $1
+            AND merchant_id = $2
+            AND cancelled_at IS NULL
+      RETURNING {PR_COLS}"
+    ))
+    .bind(id)
+    .bind(merchant_id)
+    .fetch_optional(db)
     .await
 }
 
@@ -422,6 +555,73 @@ pub async fn find_pending_by_wallet_and_memo(
     .fetch_optional(db)
     .await
 }
+
+/// Marks a pending request as paid and records the payment that fulfilled it.
+pub async fn mark_paid(db: &PgPool, request_id: Uuid, payment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE payment_requests
+            SET status = 'paid', payment_id = $2, updated_at = now()
+          WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(request_id)
+    .bind(payment_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
          
 
 /* … truncated 6774 chars — edit only what you need near the top … */
+
+#[cfg(test)]
+mod amount_validation_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// Amount validation runs before any query, so a lazy pool that never
+    /// connects is enough to exercise it.
+    fn lazy_pool() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost:5432/aframp")
+            .expect("lazy pool")
+    }
+
+    async fn create_with_amount(
+        amount_stroops: i64,
+    ) -> Result<PaymentRequest, PaymentRequestError> {
+        create_payment_request(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            amount_stroops,
+            "XLM".to_string(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn service_rejects_zero_amount() {
+        let err = create_with_amount(0).await.expect_err("zero must be rejected");
+        assert!(matches!(err, PaymentRequestError::InvalidAmount));
+    }
+
+    #[tokio::test]
+    async fn service_rejects_negative_amount() {
+        for amount in [-1, -10_000_000, i64::MIN] {
+            let err = create_with_amount(amount)
+                .await
+                .expect_err("negative amount must be rejected");
+            assert!(matches!(err, PaymentRequestError::InvalidAmount));
+        }
+    }
+
+    #[test]
+    fn invalid_amount_message_is_shared() {
+        assert_eq!(
+            PaymentRequestError::InvalidAmount.to_string(),
+            AMOUNT_NOT_POSITIVE_MSG
+        );
+    }
+}

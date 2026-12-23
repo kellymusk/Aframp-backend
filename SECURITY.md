@@ -30,6 +30,8 @@ inline script is allowed by its SHA-256 hash, computed at compile time (see
 [`docs/SECURITY.md`](docs/SECURITY.md#admin-dashboard-content-security-policy)).
 Do not use `'unsafe-inline'` in `script-src`. The response must also include
 `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
+It is sent with `Cache-Control: no-store` so a proxy or CDN never serves a
+stale copy of the inline script after a fix ships (see `docs/SECURITY.md`).
 
 ## HSTS (Strict-Transport-Security)
 

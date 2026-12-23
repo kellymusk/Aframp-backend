@@ -19,6 +19,7 @@ const ADMIN_DATA_ROUTES: &[&str] = &[
     "/admin/users",
     "/admin/wallets",
     "/admin/transactions",
+    "/admin/payments/00000000-0000-0000-0000-000000000000",
     "/admin/withdrawals",
     "/admin/payment-requests",
     "/admin/webhooks/health",
@@ -196,6 +197,42 @@ async fn admin_dashboard_sends_security_headers() {
     assert_eq!(headers["x-content-type-options"], "nosniff");
 }
 
+/// #1603: a proxy or CDN must never cache the dashboard shell, or a stale
+/// inline script could outlive a security fix to it.
+#[tokio::test]
+async fn admin_dashboard_is_not_cacheable() {
+    let app = aframp::router(common::state().await);
+    let (status, _, headers) =
+        common::send_with_response_headers(app, "GET", "/admin", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        headers.get("etag").is_some(),
+        "dashboard should carry an ETag derived from the page"
+    );
+}
+
+/// Revalidating with the dashboard's ETag returns `304` while the security
+/// headers (including `no-store`) are still present.
+#[tokio::test]
+async fn admin_dashboard_revalidates_with_etag() {
+    let app = aframp::router(common::state().await);
+    let (_, _, headers) =
+        common::send_with_response_headers(app.clone(), "GET", "/admin", None, None).await;
+    let etag = headers["etag"].to_str().unwrap().to_string();
+
+    let (status, _, headers) = common::send_request_with_response_headers(
+        app,
+        "GET",
+        "/admin",
+        None,
+        None,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(headers.get("content-security-policy").is_some());
 /// The CSP on `GET /admin` must pin the SHA-256 of the exact inline script
 /// the same response serves (#1592), so the page's own script runs and any
 /// other inline script is blocked.
@@ -471,4 +508,87 @@ async fn admin_roles_gate_financial_and_personal_data() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn admin_can_read_one_payment_by_id() {
+    let (app, db) = app_and_db().await;
+    let (merchant_token, merchant_id) = ensure_merchant(&app, "admin_payment_by_id").await;
+    let (status, wallet) = send(
+        app.clone(),
+        "POST",
+        "/wallet/create",
+        Some(&merchant_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet create failed: {wallet}");
+
+    let mut ids = Vec::new();
+    for flagged in [true, false] {
+        let tx_hash = format!("tx_admin_{}", uuid::Uuid::new_v4().simple());
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO payments
+               (merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops,
+                asset, network, status, confirmations, flagged)
+             VALUES ($1::uuid, $2::uuid, $3, $4, 50000000, 'XLM', 'stellar', 'confirmed', 7, $5)
+             RETURNING id",
+        )
+        .bind(&merchant_id)
+        .bind(wallet["id"].as_str().unwrap())
+        .bind(wallet["address"].as_str().unwrap())
+        .bind(&tx_hash)
+        .bind(flagged)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        ids.push((id, tx_hash, flagged));
+    }
+
+    let finance = admin_token(&app, &db).await;
+    set_admin_role(&app, &db, &finance, Some("finance")).await;
+
+    for (id, tx_hash, flagged) in &ids {
+        let path = format!("/admin/payments/{id}");
+        let (status, row) = send(app.clone(), "GET", &path, Some(&finance), None).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {row}");
+        assert_eq!(row["id"], id.to_string());
+        assert_eq!(row["merchant_id"], merchant_id);
+        assert_eq!(row["merchant_name"], "Test Merchant");
+        assert_eq!(row["wallet_address"], wallet["address"]);
+        assert_eq!(row["tx_hash"], *tx_hash);
+        assert_eq!(row["amount_stroops"], 50_000_000);
+        assert_eq!(row["asset"], "XLM");
+        assert_eq!(row["network"], "stellar");
+        assert_eq!(row["status"], "confirmed");
+        assert_eq!(row["confirmations"], 7);
+        assert_eq!(row["flagged"], *flagged);
+        assert!(row["created_at"].is_string(), "{row}");
+        assert!(row["updated_at"].is_string(), "{row}");
+    }
+
+    let path = format!("/admin/payments/{}", ids[0].0);
+
+    // An admin without financials access is refused, even for a real payment.
+    let support = admin_token(&app, &db).await;
+    set_admin_role(&app, &db, &support, Some("support")).await;
+    assert_eq!(
+        status_of(&app, &support, &path).await,
+        StatusCode::FORBIDDEN
+    );
+    // So is the merchant that owns the payment.
+    assert_eq!(
+        status_of(&app, &merchant_token, &path).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let unknown = format!("/admin/payments/{}", uuid::Uuid::new_v4());
+    let (status, body) = send(app.clone(), "GET", &unknown, Some(&finance), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "PAYMENT_NOT_FOUND");
+
+    assert_eq!(
+        status_of(&app, &finance, "/admin/payments/not-a-uuid").await,
+        StatusCode::BAD_REQUEST
+    );
 }

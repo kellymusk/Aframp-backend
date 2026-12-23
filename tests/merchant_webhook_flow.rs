@@ -70,6 +70,7 @@ fn fast_retries(max_attempts: u32) -> RetryPolicy {
     RetryPolicy {
         max_attempts,
         base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(100),
     }
 }
 

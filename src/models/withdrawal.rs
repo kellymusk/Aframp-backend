@@ -21,6 +21,7 @@ pub struct Withdrawal {
     /// `mask_account_number`) before being included in any API response or
     /// log output.
     pub account_number: Option<String>,
+    pub destination_address: Option<String>,
     pub failure_reason: Option<String>,
     pub idempotency_key: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -33,8 +34,12 @@ pub struct Withdrawal {
 pub struct CreateWithdrawalRequest {
     pub amount_stroops: i64,
     pub asset: Option<String>,
-    pub bank_code: String,
-    pub account_number: String,
+    #[serde(default)]
+    pub bank_code: Option<String>,
+    #[serde(default)]
+    pub account_number: Option<String>,
+    #[serde(default)]
+    pub destination_address: Option<String>,
 }
 
 impl CreateWithdrawalRequest {
@@ -70,6 +75,10 @@ pub struct NewWithdrawal {
     pub merchant_id: Uuid,
     pub amount_stroops: i64,
     pub asset: String,
+    pub bank_code: Option<String>,
+    pub account_number: Option<String>,
+    pub destination_address: Option<String>,
+}
     pub bank_code: String,
     pub account_number: String,
     pub idempotency_key: Option<String>,

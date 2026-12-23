@@ -1,7 +1,7 @@
 //! Outbound webhooks: merchants register URLs, and events such as
 //! `payment.confirmed` are POSTed to each of them, signed with
 //! HMAC-SHA256 over the raw body using `WEBHOOK_SECRET`, and retried with
-//! exponential backoff. Every delivery is recorded in `webhook_deliveries`.
+//! exponential backoff with jitter. Every delivery is recorded in `webhook_deliveries`.
 
 use std::time::Duration;
 
@@ -64,11 +64,16 @@ pub enum RegisterWebhookError {
 }
 
 /// How many times a delivery is attempted and how long to wait between
-/// attempts: `base_delay`, then doubling (1s, 2s, 4s, 8s by default).
+/// attempts: `base_delay`, then doubling (1s, 2s, 4s, 8s by default), never
+/// more than `max_delay`, then spread by +/-[`JITTER_FRACTION`].
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
     pub base_delay: Duration,
+    /// Cap on the doubled wait, applied before jitter, so a long
+    /// `max_attempts` cannot produce multi-hour gaps. A wait is therefore at
+    /// most `max_delay * (1 + JITTER_FRACTION)`.
+    pub max_delay: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -76,8 +81,36 @@ impl Default for RetryPolicy {
         Self {
             max_attempts: 5,
             base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
         }
     }
+}
+
+/// Each retry wait is scaled by a random factor in
+/// `[1 - JITTER_FRACTION, 1 + JITTER_FRACTION]`, so deliveries that failed
+/// together (a downstream outage) do not all retry at the same instant when
+/// the merchant's endpoint recovers.
+pub const JITTER_FRACTION: f64 = 0.25;
+
+impl RetryPolicy {
+    /// The wait before retry number `retry` (1 = the wait after the first
+    /// failed attempt) before jitter: `base_delay * 2^(retry - 1)`, capped at
+    /// `max_delay`.
+    pub fn nominal_delay(&self, retry: u32) -> Duration {
+        let factor = 2u32.saturating_pow(retry.saturating_sub(1));
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// [`nominal_delay`](Self::nominal_delay) with jitter applied.
+    pub fn jittered_delay(&self, retry: u32, rng: &mut impl rand::Rng) -> Duration {
+        jitter(self.nominal_delay(retry), rng)
+    }
+}
+
+/// Scales `delay` by a uniformly random factor within +/-[`JITTER_FRACTION`].
+pub fn jitter(delay: Duration, rng: &mut impl rand::Rng) -> Duration {
+    let factor = rng.gen_range((1.0 - JITTER_FRACTION)..=(1.0 + JITTER_FRACTION));
+    Duration::try_from_secs_f64(delay.as_secs_f64() * factor).unwrap_or(delay)
 }
 
 /// Whether `ip` is reachable on the public internet. Webhook URLs are
@@ -571,7 +604,6 @@ pub async fn deliver(
     policy: RetryPolicy,
 ) {
     let signature = sign(secret, body.as_bytes());
-    let mut delay = policy.base_delay;
 
     for attempt in 1..=policy.max_attempts {
         let error = attempt_once(http, &signature, url, event_type, body).await;
@@ -596,6 +628,11 @@ pub async fn deliver(
                     .await
                 {
                     tracing::warn!(error = %e, %delivery_id, "failed to persist webhook retry");
+                if attempt < policy.max_attempts {
+                    // Drawn in its own statement: `ThreadRng` is not `Send`
+                    // and must not be held across the `.await` below.
+                    let wait = policy.jittered_delay(attempt, &mut rand::thread_rng());
+                    tokio::time::sleep(wait).await;
                 }
                 tokio::time::sleep(delay).await;
                 delay *= 2;
@@ -928,3 +965,88 @@ mod response_cap_tests {
     }
 }
 
+/* … truncated 1265 chars — edit only what you need near the top … */
+
+#[cfg(test)]
+mod retry_jitter_tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    fn policy() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 5,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn nominal_delay_doubles_from_the_base() {
+        let secs: Vec<u64> = (1..=4).map(|n| policy().nominal_delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn nominal_delay_is_capped_at_max_delay() {
+        let capped = RetryPolicy {
+            max_delay: Duration::from_secs(5),
+            ..policy()
+        };
+        let secs: Vec<u64> = (1..=6).map(|n| capped.nominal_delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 5, 5, 5]);
+    }
+
+    #[test]
+    fn nominal_delay_does_not_overflow_on_a_huge_retry_number() {
+        assert_eq!(policy().nominal_delay(u32::MAX), Duration::from_secs(60));
+        assert_eq!(policy().nominal_delay(0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn jitter_stays_within_25_percent_of_the_nominal_delay() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let nominal = Duration::from_secs(8);
+        for _ in 0..1_000 {
+            let wait = jitter(nominal, &mut rng);
+            assert!(wait >= nominal.mul_f64(0.75), "{wait:?} is below -25%");
+            assert!(wait <= nominal.mul_f64(1.25), "{wait:?} is above +25%");
+        }
+    }
+
+    #[test]
+    fn jitter_actually_spreads_the_delays() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let waits: std::collections::HashSet<Duration> = (0..100)
+            .map(|_| jitter(Duration::from_secs(8), &mut rng))
+            .collect();
+        assert!(waits.len() > 50, "only {} distinct delays in 100 draws", waits.len());
+    }
+
+    #[test]
+    fn two_deliveries_with_the_same_base_delay_get_different_delays() {
+        let p = policy();
+        let mut first = StdRng::seed_from_u64(1);
+        let mut second = StdRng::seed_from_u64(2);
+        for retry in 1..=4 {
+            assert_ne!(
+                p.jittered_delay(retry, &mut first),
+                p.jittered_delay(retry, &mut second),
+                "retry {retry} waited the same time for both deliveries"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jittered_wait_never_exceeds_the_cap_plus_jitter() {
+        let p = RetryPolicy {
+            max_delay: Duration::from_secs(30),
+            ..policy()
+        };
+        let mut rng = StdRng::seed_from_u64(3);
+        let ceiling = Duration::from_secs(30).mul_f64(1.0 + JITTER_FRACTION);
+        for retry in 1..=64 {
+            assert!(p.jittered_delay(retry, &mut rng) <= ceiling, "retry {retry}");
+        }
+    }
+}

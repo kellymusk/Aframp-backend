@@ -12,13 +12,15 @@ the per-phone resend cooldown (`RESEND_COOLDOWN_SECS = 60`) or the hourly send
 cap (`MAX_SENDS_PER_HOUR = 5`). This error maps to a `429 Too Many Requests`
 response via the `too_many_requests` helper in `src/error.rs`.
 
-Currently the `429` body is:
+The `429` body includes `retry_after_secs`, and the API mirrors that value in
+the standard `Retry-After` response header:
 
 ```json
 { "error": "too many requests, please try again shortly", "code": "TOO_MANY_REQUESTS" }
 ```
 
-No `Retry-After` header is included.
+The header is added centrally by the response middleware, so OTP rate limits
+from signup, login, and phone-change all expose the same contract.
 
 ---
 
