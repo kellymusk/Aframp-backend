@@ -77,14 +77,22 @@ pub async fn verify_bank(
 #[derive(Deserialize)]
 pub struct WithdrawalFeeParams {
     pub amount_stroops: i64,
+    /// Asset code to quote fees for. Defaults to `cNGN` (the only currently
+    /// supported withdrawal asset). Pass an explicit value to future-proof
+    /// clients as multi-asset withdrawals are added.
+    pub asset: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 pub struct WithdrawalFeeResponse {
     pub amount_stroops: i64,
+    pub asset: String,
     pub fee_stroops: i64,
     pub net_amount_stroops: i64,
 }
+
+/// Supported withdrawal assets. Extend this list as new assets are onboarded.
+const SUPPORTED_WITHDRAWAL_ASSETS: &[&str] = &["cNGN"];
 
 pub async fn withdrawal_fee(
     _auth: AuthUser,
@@ -97,11 +105,20 @@ pub async fn withdrawal_fee(
         ));
     }
 
+    let asset = params.asset.as_deref().unwrap_or("cNGN");
+    if !SUPPORTED_WITHDRAWAL_ASSETS.contains(&asset) {
+        return Err(bad_request_field(
+            "asset",
+            "unsupported asset; currently only cNGN withdrawals are supported",
+        ));
+    }
+
     let (fee_stroops, net_amount_stroops) =
         withdrawals::calculate_withdrawal_fee(params.amount_stroops);
 
     Ok(Json(WithdrawalFeeResponse {
         amount_stroops: params.amount_stroops,
+        asset: asset.to_owned(),
         fee_stroops,
         net_amount_stroops,
     }))
@@ -140,15 +157,37 @@ pub async fn create(
             "must be a positive number",
         ));
     }
-    if !is_valid_bank_code(&req.bank_code) {
-        return Err(bad_request_field("bank_code", "must be a 3-digit code"));
+
+    let asset = req.asset.unwrap_or_else(|| "cNGN".to_string());
+    if asset == "cNGN" {
+        let bank_code = req.bank_code.as_deref().unwrap_or("").trim().to_string();
+        let account_number = req.account_number.as_deref().unwrap_or("").trim().to_string();
+        if !is_valid_bank_code(&bank_code) {
+            return Err(bad_request_field("bank_code", "must be a 3-digit code"));
+        }
+        if !is_valid_account_number(&account_number) {
+            return Err(bad_request_field(
+                "account_number",
+                "must be a 10-digit NUBAN account number",
+            ));
+        }
+    } else if asset == "XLM" {
+        let destination = req
+            .destination_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if destination.is_none() {
+            return Err(bad_request_field(
+                "destination_address",
+                "destination_address is required for XLM withdrawals",
+            ));
+        }
+    } else {
+        return Err(bad_request("withdrawals are only supported for the cNGN or XLM assets"));
     }
-    if !is_valid_account_number(&req.account_number) {
-        return Err(bad_request_field(
-            "account_number",
-            "must be a 10-digit NUBAN account number",
-        ));
-    }
+
+    let withdrawal = withdrawals::create_withdrawal(
     let idempotency_key = headers
         .get("Idempotency-Key")
         .and_then(|v| v.to_str().ok())
@@ -170,9 +209,10 @@ pub async fn create(
         NewWithdrawal {
             merchant_id,
             amount_stroops: req.amount_stroops,
-            asset: req.asset.unwrap_or_else(|| "cNGN".into()),
+            asset,
             bank_code: req.bank_code,
             account_number: req.account_number,
+            destination_address: req.destination_address,
             idempotency_key: idempotency_key.clone(),
         },
         idempotency_key.as_deref(),
@@ -284,6 +324,23 @@ pub(crate) fn mask_account_number(account_number: &str) -> String {
     format!("****{last4}")
 }
 
+fn map_withdrawal_error(err: WithdrawalError) -> (axum::http::StatusCode, Json<crate::error::ApiError>) {
+    match err {
+        WithdrawalError::InsufficientBalance => bad_request("insufficient available balance"),
+        WithdrawalError::UnsupportedAsset => {
+            bad_request("withdrawals are only supported for the cNGN or XLM assets")
+        }
+        WithdrawalError::InvalidAmountPrecision => {
+            bad_request("amount_stroops must be a whole number of kobo")
+        }
+        WithdrawalError::InvalidDestinationAddress => bad_request(
+            "destination_address is required for XLM withdrawals",
+        ),
+        WithdrawalError::MissingBankDetails => bad_request(
+            "bank_code and account_number are required for cNGN withdrawals",
+        ),
+        WithdrawalError::PayoutFailed(msg) => bad_gateway(&msg),
+        WithdrawalError::Database(e) => internal(e),
 #[cfg(test)]
 mod tests {
     use super::mask_account_number;

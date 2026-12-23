@@ -15,16 +15,23 @@ use uuid::Uuid;
 
 use crate::auth::password;
 use crate::models::ApiKey;
+use crate::pagination::{Cursor, Page};
 
 /// Characters of the random handle stored in the clear alongside the hash.
 const PREFIX_LEN: usize = 8;
 /// Characters of the secret half. 32 hex chars = 128 bits.
 const SECRET_LEN: usize = 32;
+/// Most active (non-revoked) keys one merchant may hold. Creating another
+/// returns `409 API_KEY_LIMIT_REACHED` until one is revoked, so a faulty client
+/// looping on `POST /api-keys` cannot mint thousands of credentials.
+pub const MAX_ACTIVE_API_KEYS: i64 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiKeyError {
     #[error("environment must be `test` or `live`")]
     InvalidEnvironment,
+    #[error("merchant already has the maximum of {limit} active api keys")]
+    LimitReached { limit: i64 },
     #[error("failed to hash api key")]
     Hashing,
     #[error(transparent)]
@@ -87,6 +94,25 @@ pub async fn create(
     let key_prefix = format!("sk_{environment}_{handle}");
     let secret_hash = password::hash(&secret).map_err(|_| ApiKeyError::Hashing)?;
 
+    // Count and insert under a per-merchant lock, so two concurrent creations
+    // cannot both see room for one more key.
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("api_keys:{merchant_id}"))
+        .execute(&mut *tx)
+        .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_keys WHERE merchant_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(merchant_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= MAX_ACTIVE_API_KEYS {
+        return Err(ApiKeyError::LimitReached {
+            limit: MAX_ACTIVE_API_KEYS,
+        });
+    }
+
     let record = sqlx::query_as::<_, ApiKey>(
         "INSERT INTO api_keys (merchant_id, key_prefix, secret_hash, environment, created_by_ip)
          VALUES ($1, $2, $3, $4, $5)
@@ -98,7 +124,9 @@ pub async fn create(
     .bind(environment)
     .bind(created_by_ip)
     .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(CreatedApiKey {
         // The full key, exactly as the caller must send it back.
@@ -121,6 +149,36 @@ pub async fn list_active(db: &PgPool, merchant_id: Uuid) -> Result<Vec<ApiKey>, 
     .bind(merchant_id)
     .fetch_all(db)
     .await
+}
+
+/// One page of a merchant's active keys, newest first. Keyset-paginated on
+/// `(created_at, id)` like the other merchant list endpoints, so a key created
+/// or revoked mid-walk never shifts or repeats a later page.
+#[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id))]
+pub async fn list_active_page(
+    db: &PgPool,
+    merchant_id: Uuid,
+    limit: i64,
+    cursor: Option<Cursor>,
+) -> Result<Page<ApiKey>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, ApiKey>(
+        "SELECT id, merchant_id, key_prefix, environment, created_at, revoked_at
+           FROM api_keys
+          WHERE merchant_id = $1 AND revoked_at IS NULL
+            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid))
+          ORDER BY created_at DESC, id DESC
+          LIMIT $4",
+    )
+    .bind(merchant_id)
+    .bind(cursor.as_ref().map(|c| c.created_at))
+    .bind(cursor.as_ref().map(|c| c.id))
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await?;
+    Ok(Page::new(rows, limit, |k| Cursor {
+        created_at: k.created_at,
+        id: k.id,
+    }))
 }
 
 /// Stamps `revoked_at`, scoped to the owning merchant. Returns the revoked

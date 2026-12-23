@@ -1,5 +1,7 @@
 use axum::extract::{Path, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,9 +10,10 @@ use uuid::Uuid;
 use crate::auth::extractor::{AuthMethod, AuthUser};
 use crate::client_ip::client_ip;
 use crate::error::{
-    bad_request, bad_request_field, forbidden, internal, not_found, ApiResult, ErrorCode,
+    bad_request, bad_request_field, conflict, forbidden, internal, not_found, ApiResult, ErrorCode,
 };
-use crate::models::ApiKey;
+use crate::models::{ApiKey, ListParams};
+use crate::pagination::{Cursor, Page};
 use crate::services::api_keys::{self, ApiKeyError};
 use crate::AppState;
 
@@ -76,12 +79,25 @@ pub async fn create(
     ))
 }
 
-pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Vec<ApiKey>>> {
+/// `GET /api-keys?limit=&cursor=` — the merchant's active keys, newest first,
+/// as `{ data, next_cursor }` like the other merchant list endpoints.
+pub async fn list(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(params): Query<ListParams>,
+) -> ApiResult<Json<Page<ApiKey>>> {
     let merchant_id = merchant_of(&auth)?;
-    let keys = api_keys::list_active(&state.db, merchant_id)
+    let cursor = match params.cursor.as_deref() {
+        Some(raw) => Some(
+            Cursor::decode(raw)
+                .ok_or_else(|| bad_request(ErrorCode::InvalidParameters, "invalid cursor"))?,
+        ),
+        None => None,
+    };
+    let page = api_keys::list_active_page(&state.db, merchant_id, params.merchant_limit(), cursor)
         .await
         .map_err(internal)?;
-    Ok(Json(keys))
+    Ok(Json(page))
 }
 
 /// Revoking is idempotent from the caller's side only in the sense that a
@@ -114,6 +130,10 @@ fn map_error(err: ApiKeyError) -> (StatusCode, Json<crate::error::ApiError>) {
         ApiKeyError::InvalidEnvironment => {
             bad_request_field("environment", "must be `test` or `live`")
         }
+        ApiKeyError::LimitReached { limit } => conflict(
+            ErrorCode::ApiKeyLimitReached,
+            &format!("at most {limit} active api keys are allowed; revoke one before creating another"),
+        ),
         other => internal(other),
     }
 }

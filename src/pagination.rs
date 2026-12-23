@@ -1,3 +1,25 @@
+//! Keyset (cursor) pagination shared by the list endpoints.
+//!
+//! # Stability guarantee
+//!
+//! A cursor names the last row returned, not an offset. List queries order by
+//! `(created_at, id) DESC` and resume with `(created_at, id) < cursor`, so
+//! inserting rows while a client is paging never duplicates or skips a row
+//! that existed when page 1 was fetched. New rows normally sort ahead of the
+//! cursor, so they don't appear in the current scan; clients see them by
+//! starting again without a cursor.
+//!
+//! This holds only while:
+//! - the query orders by, and compares, both columns (`created_at` alone would
+//!   skip rows that share a timestamp across a page boundary);
+//! - `created_at` and `id` are never updated;
+//! - rows keep matching the query's filters. Pages are not a snapshot: a row
+//!   whose `status` changes mid-scan can enter or leave a filtered list.
+//!
+//! `tests/pagination_flow.rs` checks this for transactions, payment requests
+//! and withdrawals. See `docs/proposals/1442-pagination-helper.md` for the
+//! proposed shared cursor-parsing helper; it does not change this guarantee.
+
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -27,12 +49,16 @@ impl Cursor {
     }
 }
 
-/// Wraps a page of results with the cursor to request the next page.
-/// `next_cursor` is `None` once the caller has reached the end of the set.
+/// Wraps a page of results with cursor and pagination metadata.
+/// `total_count` is optional because some list queries deliberately avoid a
+/// second COUNT(*) scan; endpoints that can provide it should use
+/// [`Page::with_total_count`].
 #[derive(serde::Serialize)]
 pub struct Page<T> {
     pub data: Vec<T>,
     pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub total_count: Option<i64>,
 }
 
 impl<T> Page<T> {
@@ -43,7 +69,18 @@ impl<T> Page<T> {
         } else {
             None
         };
-        Page { data, next_cursor }
+        Page {
+            data,
+            has_more: next_cursor.is_some(),
+            next_cursor,
+            total_count: None,
+        }
+    }
+
+    /// Attach a count computed with the same filters as the data query.
+    pub fn with_total_count(mut self, total_count: i64) -> Page<T> {
+        self.total_count = Some(total_count);
+        self
     }
 }
 

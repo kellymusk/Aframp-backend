@@ -1,7 +1,7 @@
 //! Outbound webhooks: merchants register URLs, and events such as
 //! `payment.confirmed` are POSTed to each of them, signed with
 //! HMAC-SHA256 over the raw body using `WEBHOOK_SECRET`, and retried with
-//! exponential backoff. Every delivery is recorded in `webhook_deliveries`.
+//! exponential backoff with jitter. Every delivery is recorded in `webhook_deliveries`.
 
 use std::time::Duration;
 
@@ -64,11 +64,16 @@ pub enum RegisterWebhookError {
 }
 
 /// How many times a delivery is attempted and how long to wait between
-/// attempts: `base_delay`, then doubling (1s, 2s, 4s, 8s by default).
+/// attempts: `base_delay`, then doubling (1s, 2s, 4s, 8s by default), never
+/// more than `max_delay`, then spread by +/-[`JITTER_FRACTION`].
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
     pub base_delay: Duration,
+    /// Cap on the doubled wait, applied before jitter, so a long
+    /// `max_attempts` cannot produce multi-hour gaps. A wait is therefore at
+    /// most `max_delay * (1 + JITTER_FRACTION)`.
+    pub max_delay: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -76,8 +81,36 @@ impl Default for RetryPolicy {
         Self {
             max_attempts: 5,
             base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
         }
     }
+}
+
+/// Each retry wait is scaled by a random factor in
+/// `[1 - JITTER_FRACTION, 1 + JITTER_FRACTION]`, so deliveries that failed
+/// together (a downstream outage) do not all retry at the same instant when
+/// the merchant's endpoint recovers.
+pub const JITTER_FRACTION: f64 = 0.25;
+
+impl RetryPolicy {
+    /// The wait before retry number `retry` (1 = the wait after the first
+    /// failed attempt) before jitter: `base_delay * 2^(retry - 1)`, capped at
+    /// `max_delay`.
+    pub fn nominal_delay(&self, retry: u32) -> Duration {
+        let factor = 2u32.saturating_pow(retry.saturating_sub(1));
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// [`nominal_delay`](Self::nominal_delay) with jitter applied.
+    pub fn jittered_delay(&self, retry: u32, rng: &mut impl rand::Rng) -> Duration {
+        jitter(self.nominal_delay(retry), rng)
+    }
+}
+
+/// Scales `delay` by a uniformly random factor within +/-[`JITTER_FRACTION`].
+pub fn jitter(delay: Duration, rng: &mut impl rand::Rng) -> Duration {
+    let factor = rng.gen_range((1.0 - JITTER_FRACTION)..=(1.0 + JITTER_FRACTION));
+    Duration::try_from_secs_f64(delay.as_secs_f64() * factor).unwrap_or(delay)
 }
 
 /// Whether `ip` is reachable on the public internet. Webhook URLs are
@@ -210,6 +243,19 @@ pub fn delivery_client() -> reqwest::Client {
 /// Registers `url` for the merchant. Unless `allow_private_targets` (tests,
 /// local development), the URL must not name localhost or a non-public IP.
 /// Hostnames are checked again at delivery by [`PublicOnlyResolver`].
+///
+/// # Uniqueness scope (#1647)
+///
+/// Uniqueness is **per merchant** — `UNIQUE (merchant_id, url)` — not global,
+/// so two different merchants may register the same URL (e.g. two shops on
+/// one shared-hosting platform whose webhook path is the same). This is
+/// deliberate: independent merchants must not be able to block each other from
+/// registering their own endpoint. Events are dispatched per merchant to that
+/// merchant's registered rows only, so a shared URL receives each merchant's
+/// own `payment.confirmed` events. If two merchants do register the same URL,
+/// a warning is logged so operators can spot the cross-merchant leak risk: a
+/// compromised shared endpoint would then receive both merchants' event
+/// bodies. Merchants should always use merchant-specific URLs (see API.md).
 pub async fn register(
     db: &PgPool,
     merchant_id: Uuid,
@@ -244,12 +290,36 @@ pub async fn register(
         }
     }
 
+    // #1647: the unique constraint is (merchant_id, url), so the same URL can
+    // be registered by several merchants. That is intentional (see the
+    // doc comment), but it deserves a warning: a shared endpoint receives each
+    // registering merchant's events, which is a leak surface if that endpoint
+    // is ever compromised.
+    let normalized = parsed.as_str();
+    let shared: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM merchant_webhooks
+          WHERE url = $1 AND merchant_id <> $2",
+    )
+    .bind(normalized)
+    .bind(merchant_id)
+    .fetch_one(db)
+    .await
+    .map_err(RegisterWebhookError::Database)?;
+    if shared > 0 {
+        tracing::warn!(
+            url = normalized,
+            merchants = shared,
+            "webhook URL is already registered by another merchant; \
+             recommend merchant-specific webhook URLs (see API.md)"
+        );
+    }
+
     sqlx::query_as::<_, MerchantWebhook>(
         "INSERT INTO merchant_webhooks (merchant_id, url) VALUES ($1, $2)
          RETURNING id, merchant_id, url, created_at",
     )
     .bind(merchant_id)
-    .bind(parsed.as_str())
+    .bind(normalized)
     .fetch_one(db)
     .await
     .map_err(|e| match &e {
@@ -533,6 +603,16 @@ pub async fn dispatch(
 
 /// POST `body` to `url` until it gets a 2xx or `policy.max_attempts` is
 /// reached, updating the delivery row after every attempt.
+///
+/// # Persistence (#1447 / #1649)
+///
+/// Retries are not only in-process: before waiting for the next attempt, a
+/// row is written to `webhook_retry_queue` carrying the payload, the attempt
+/// number and a backoff-scheduled `next_retry_at`. The row is deleted once the
+/// delivery resolves (`delivered` or `failed`). A process restart therefore
+/// loses nothing: [`drain_retry_queue`] — run by
+/// [`spawn_webhook_retry_worker`] in the server and callable directly — picks
+/// up the queued attempts and finishes them.
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver(
     db: &PgPool,
@@ -545,57 +625,273 @@ pub async fn deliver(
     policy: RetryPolicy,
 ) {
     let signature = sign(secret, body.as_bytes());
-    let mut delay = policy.base_delay;
 
     for attempt in 1..=policy.max_attempts {
-        let result = http
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(SIGNATURE_HEADER, &signature)
-            .header(EVENT_HEADER, event_type)
-            .body(body.to_string())
-            .send()
-            .await;
-        let error = match result {
-            Ok(resp) if resp.status().is_success() => None,
-            Ok(resp) => Some(format!("HTTP {}", resp.status())),
-            Err(e) => Some(e.to_string()),
-        };
-
-        let status = match (&error, attempt == policy.max_attempts) {
-            (None, _) => "delivered",
-            (Some(_), true) => "failed",
-            (Some(_), false) => "pending",
-        };
-        if let Err(e) = sqlx::query(
-            "UPDATE webhook_deliveries
-                SET status = $2, attempts = $3, last_error = $4, updated_at = now()
-              WHERE id = $1",
-        )
-        .bind(delivery_id)
-        .bind(status)
-        .bind(attempt as i32)
-        .bind(&error)
-        .execute(db)
-        .await
-        {
-            tracing::warn!(error = %e, %delivery_id, "failed to record webhook delivery attempt");
-        }
+        let error = attempt_once(http, &signature, url, event_type, body).await;
+        let resolved =
+            record_attempt(db, delivery_id, attempt, error.as_deref(), &policy).await;
 
         match error {
             None => {
                 tracing::info!(%delivery_id, url, event_type, attempt, "webhook delivered");
+                clear_retry(db, delivery_id).await;
                 return;
             }
             Some(err) => {
                 tracing::warn!(%delivery_id, url, event_type, attempt, error = %err, "webhook delivery attempt failed");
-                if attempt < policy.max_attempts {
-                    tokio::time::sleep(delay).await;
-                    delay *= 2;
+                if resolved.is_final() {
+                    clear_retry(db, delivery_id).await;
+                    return;
                 }
+                // Durable intent to retry: survives a restart or crash that
+                // would otherwise drop this pending attempt.
+                if let Err(e) = enqueue_retry(db, delivery_id, event_type, body, attempt, delay)
+                    .await
+                {
+                    tracing::warn!(error = %e, %delivery_id, "failed to persist webhook retry");
+                if attempt < policy.max_attempts {
+                    // Drawn in its own statement: `ThreadRng` is not `Send`
+                    // and must not be held across the `.await` below.
+                    let wait = policy.jittered_delay(attempt, &mut rand::thread_rng());
+                    tokio::time::sleep(wait).await;
+                }
+                tokio::time::sleep(delay).await;
+                delay *= 2;
             }
         }
     }
+}
+
+/// One queued retry row, joined with the URL it must be POSTed to.
+#[derive(Debug, sqlx::FromRow)]
+struct QueuedRetry {
+    delivery_id: Uuid,
+    event_type: String,
+    payload: String,
+    attempt: i32,
+    url: String,
+}
+
+/// The outcome of recording an attempt: either more attempts are owed, or the
+/// delivery has resolved and its retry row must be removed.
+enum AttemptOutcome {
+    Pending,
+    Final,
+}
+
+impl AttemptOutcome {
+    fn is_final(&self) -> bool {
+        matches!(self, AttemptOutcome::Final)
+    }
+}
+
+/// Backoff before attempt `attempt + 1`: `base_delay` doubled per attempt
+/// already spent (1s, 2s, 4s, 8s by default).
+fn backoff_after(policy: RetryPolicy, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    policy.base_delay.saturating_mul(1u32 << shift)
+}
+
+/// POSTs the signed body once and classifies the result: `None` on 2xx,
+/// otherwise the error to record.
+async fn attempt_once(
+    http: &reqwest::Client,
+    signature: &str,
+    url: &str,
+    event_type: &str,
+    body: &str,
+) -> Option<String> {
+    let result = http
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(SIGNATURE_HEADER, signature)
+        .header(EVENT_HEADER, event_type)
+        .body(body.to_string())
+        .send()
+        .await;
+    match result {
+        Ok(resp) if resp.status().is_success() => None,
+        Ok(resp) => Some(format!("HTTP {}", resp.status())),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Writes the attempt to `webhook_deliveries` and reports whether the
+/// delivery is done (`Final`) or still owes retries (`Pending`).
+async fn record_attempt(
+    db: &PgPool,
+    delivery_id: Uuid,
+    attempt: u32,
+    error: Option<&str>,
+    policy: &RetryPolicy,
+) -> AttemptOutcome {
+    let status = match (error, attempt == policy.max_attempts) {
+        (None, _) => "delivered",
+        (Some(_), true) => "failed",
+        (Some(_), false) => "pending",
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE webhook_deliveries
+            SET status = $2, attempts = $3, last_error = $4, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .bind(status)
+    .bind(attempt as i32)
+    .bind(error)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(error = %e, %delivery_id, "failed to record webhook delivery attempt");
+    }
+    match status {
+        "delivered" | "failed" => AttemptOutcome::Final,
+        _ => AttemptOutcome::Pending,
+    }
+}
+
+/// Removes any queued retry for a resolved delivery.
+async fn clear_retry(db: &PgPool, delivery_id: Uuid) {
+    if let Err(e) = sqlx::query("DELETE FROM webhook_retry_queue WHERE delivery_id = $1")
+        .bind(delivery_id)
+        .execute(db)
+        .await
+    {
+        tracing::warn!(error = %e, %delivery_id, "failed to clear webhook retry queue row");
+    }
+}
+
+/// Persists one pending retry for `delivery_id`, scheduled `delay` from now.
+async fn enqueue_retry(
+    db: &PgPool,
+    delivery_id: Uuid,
+    event_type: &str,
+    body: &str,
+    attempt: u32,
+    delay: Duration,
+) -> Result<(), sqlx::Error> {
+    let webhook_id: Uuid =
+        sqlx::query_scalar("SELECT webhook_id FROM webhook_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(db)
+            .await?;
+    let next_retry_at =
+        chrono::Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
+    sqlx::query(
+        "INSERT INTO webhook_retry_queue
+             (webhook_id, delivery_id, event_type, payload, attempt, next_retry_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (delivery_id) DO UPDATE
+            SET attempt = EXCLUDED.attempt,
+                next_retry_at = EXCLUDED.next_retry_at",
+    )
+    .bind(webhook_id)
+    .bind(delivery_id)
+    .bind(event_type)
+    .bind(body)
+    .bind(attempt as i32)
+    .bind(next_retry_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Drains due rows from `webhook_retry_queue`: each one gets a single
+/// delivery attempt and is either resolved (row deleted, delivery marked) or
+/// rescheduled with exponential backoff. Runs in-process after
+/// [`dispatch`] as well as from the background worker, so a process restart
+/// that leaves queued retries behind loses no events.
+///
+/// Returns how many queued retries were attempted this pass.
+pub async fn drain_retry_queue(
+    db: &PgPool,
+    http: &reqwest::Client,
+    secret: &str,
+    policy: RetryPolicy,
+    batch: i64,
+) -> Result<usize, sqlx::Error> {
+    // Claim the oldest due rows atomically (FOR UPDATE SKIP LOCKED keeps
+    // concurrent drains from double-delivering), then join each to the URL it
+    // must reach.
+    let rows = sqlx::query_as::<_, QueuedRetry>(
+        "WITH due AS (
+            SELECT id FROM webhook_retry_queue
+             WHERE next_retry_at <= now()
+             ORDER BY next_retry_at, id
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED
+         ), taken AS (
+            DELETE FROM webhook_retry_queue WHERE id IN (SELECT id FROM due)
+            RETURNING delivery_id, event_type, payload, attempt
+         )
+         SELECT t.delivery_id, t.event_type, t.payload, t.attempt, w.url
+           FROM taken t
+           JOIN webhook_deliveries d ON d.id = t.delivery_id
+           JOIN merchant_webhooks w ON w.id = d.webhook_id",
+    )
+    .bind(batch)
+    .fetch_all(db)
+    .await?;
+
+    let mut attempted = 0;
+    for row in rows {
+        attempted += 1;
+        let signature = sign(secret, row.payload.as_bytes());
+        let attempt = row.attempt.max(1) as u32 + 1;
+        let error = attempt_once(http, &signature, &row.url, &row.event_type, &row.payload).await;
+
+        if error.is_none() {
+            record_attempt(db, row.delivery_id, attempt, None, &policy).await;
+            clear_retry(db, row.delivery_id).await;
+            tracing::info!(delivery_id = %row.delivery_id, attempt, "queued webhook retry delivered");
+            continue;
+        }
+
+        if attempt >= policy.max_attempts {
+            record_attempt(db, row.delivery_id, attempt, error.as_deref(), &policy).await;
+            clear_retry(db, row.delivery_id).await;
+            continue;
+        }
+
+        // Still failing: put the row back, scheduled one backoff step later.
+        let next_retry_at = chrono::Utc::now()
+            + chrono::Duration::from_std(backoff_after(policy, attempt)).unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO webhook_retry_queue
+                 (webhook_id, delivery_id, event_type, payload, attempt, next_retry_at)
+             VALUES ((SELECT webhook_id FROM webhook_deliveries WHERE id = $1),
+                     $1, $2, $3, $4, $5)",
+        )
+        .bind(row.delivery_id)
+        .bind(&row.event_type)
+        .bind(&row.payload)
+        .bind(attempt as i32)
+        .bind(next_retry_at)
+        .execute(db)
+        .await?;
+        record_attempt(db, row.delivery_id, attempt, error.as_deref(), &policy).await;
+        tracing::warn!(delivery_id = %row.delivery_id, attempt, "queued webhook retry failed again");
+    }
+    Ok(attempted)
+}
+
+/// Background worker that drains [`drain_retry_queue`] once per interval, so
+/// retries persisted before a restart are completed by the new process.
+/// Intended for `main.rs`; tests call [`drain_retry_queue`] directly.
+pub fn spawn_webhook_retry_worker(db: PgPool, http: reqwest::Client, secret: String) {
+    tokio::spawn(async move {
+        let policy = RetryPolicy::default();
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match drain_retry_queue(&db, &http, &secret, policy, 50).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(retried = n, "webhook retry queue drained"),
+                Err(e) => tracing::warn!(error = %e, "webhook retry queue drain failed"),
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -691,3 +987,87 @@ mod response_cap_tests {
 }
 
 /* … truncated 1265 chars — edit only what you need near the top … */
+
+#[cfg(test)]
+mod retry_jitter_tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    fn policy() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 5,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn nominal_delay_doubles_from_the_base() {
+        let secs: Vec<u64> = (1..=4).map(|n| policy().nominal_delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn nominal_delay_is_capped_at_max_delay() {
+        let capped = RetryPolicy {
+            max_delay: Duration::from_secs(5),
+            ..policy()
+        };
+        let secs: Vec<u64> = (1..=6).map(|n| capped.nominal_delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 5, 5, 5]);
+    }
+
+    #[test]
+    fn nominal_delay_does_not_overflow_on_a_huge_retry_number() {
+        assert_eq!(policy().nominal_delay(u32::MAX), Duration::from_secs(60));
+        assert_eq!(policy().nominal_delay(0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn jitter_stays_within_25_percent_of_the_nominal_delay() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let nominal = Duration::from_secs(8);
+        for _ in 0..1_000 {
+            let wait = jitter(nominal, &mut rng);
+            assert!(wait >= nominal.mul_f64(0.75), "{wait:?} is below -25%");
+            assert!(wait <= nominal.mul_f64(1.25), "{wait:?} is above +25%");
+        }
+    }
+
+    #[test]
+    fn jitter_actually_spreads_the_delays() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let waits: std::collections::HashSet<Duration> = (0..100)
+            .map(|_| jitter(Duration::from_secs(8), &mut rng))
+            .collect();
+        assert!(waits.len() > 50, "only {} distinct delays in 100 draws", waits.len());
+    }
+
+    #[test]
+    fn two_deliveries_with_the_same_base_delay_get_different_delays() {
+        let p = policy();
+        let mut first = StdRng::seed_from_u64(1);
+        let mut second = StdRng::seed_from_u64(2);
+        for retry in 1..=4 {
+            assert_ne!(
+                p.jittered_delay(retry, &mut first),
+                p.jittered_delay(retry, &mut second),
+                "retry {retry} waited the same time for both deliveries"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jittered_wait_never_exceeds_the_cap_plus_jitter() {
+        let p = RetryPolicy {
+            max_delay: Duration::from_secs(30),
+            ..policy()
+        };
+        let mut rng = StdRng::seed_from_u64(3);
+        let ceiling = Duration::from_secs(30).mul_f64(1.0 + JITTER_FRACTION);
+        for retry in 1..=64 {
+            assert!(p.jittered_delay(retry, &mut rng) <= ceiling, "retry {retry}");
+        }
+    }
+}

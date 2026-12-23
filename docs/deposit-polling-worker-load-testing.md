@@ -29,6 +29,8 @@ limits, and the gaps remaining.
 | `slow_listener_100_addresses_completes_within_budget` | No | Wall-clock budget for 100 slow addresses |
 | `db_100_wallets_listener_returns_100_deposits` | **Yes** | End-to-end: seed 100 wallets, run poll cycle |
 | `db_half_failure_still_processes_good_addresses` | **Yes** | End-to-end partial failure |
+| `poll_500_addresses_with_bounded_concurrency` | No | 500 addresses at concurrency 50: bounded fan-out, cycle under `POLL_CYCLE_MAX_SECS` (#1602) |
+| `poll_once_records_deposits_at_scale` (500-wallet stage) | **Yes** | Real `poll_once` over 500 seeded wallets; times two cycles against `POLL_CYCLE_MAX_SECS` (default 30 s). See `docs/benchmarks/1602-deposit-poll-500-wallets.md` |
 | `documents_scale_limits` | No | Prints theoretical throughput ceiling |
 
 ### Running
@@ -147,7 +149,8 @@ max_wallets (×10 concurrent) = 300 × 10 = 3,000 wallets per cycle
 `STELLAR_POLL_CONCURRENCY` (default `50`, read in `src/config.rs`) caps how many
 Horizon requests the deposit worker issues in parallel per poll cycle. Setting
 it higher than your Horizon node's rate limit produces `429` responses, which
-appear as deposit poll failures in the logs.
+pause polling for the `Retry-After` period and delay deposit detection. See
+[Horizon Rate Limits](horizon-rate-limits.md).
 
 | Horizon deployment | Recommended concurrency |
 |--------------------|-------------------------|

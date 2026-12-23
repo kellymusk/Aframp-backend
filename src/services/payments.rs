@@ -5,8 +5,7 @@ use crate::models::status::PaymentStatus;
 use crate::models::{NewPayment, Payment, UpdatePaymentStatus};
 
 /// Columns selected for a [`Payment`] row.
-const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, flagged, payment_type";
-const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, confirmed_at, flagged";
+const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, confirmed_at, flagged, payment_type, payment_request_id";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {
@@ -20,31 +19,29 @@ pub enum PaymentError {
 
 #[tracing::instrument(skip_all, err, fields(merchant_id = %payment.merchant_id, tx_hash = %payment.tx_hash))]
 pub async fn record_deposit(db: &PgPool, payment: NewPayment) -> Result<Payment, PaymentError> {
+    record_deposit_if_new(db, payment).await.map(|(payment, _)| payment)
+}
+
+/// Records a deposit and reports whether this call inserted a new row. The
+/// compound key is intentional: a replay with the same transaction hash sent
+/// to another wallet is a distinct deposit, while retrying the same
+/// `(tx_hash, wallet_address)` is a no-op.
+pub async fn record_deposit_if_new(
+    db: &PgPool,
+    payment: NewPayment,
+) -> Result<(Payment, bool), PaymentError> {
     // Dedup on the compound `(tx_hash, wallet_address)` key rather than
     // `tx_hash` alone. A re-org replay (or memo-replay on a clawback) can
     // reuse a transaction hash against a *different* destination address;
     // keying on `tx_hash` only would silently return the original payment
     // row and credit the wrong merchant. The compound key matches the unique
     // index added in migration `0015_unique_payment_wallet_tx_hash.sql`.
-    let existing = sqlx::query_as::<_, Payment>(&format!(
-        "SELECT {PAYMENT_COLUMNS}
-           FROM payments
-          WHERE tx_hash = $1 AND wallet_address = $2",
-    ))
-    .bind(&payment.tx_hash)
-    .bind(&payment.wallet_address)
-    .fetch_optional(db)
-    .await?;
-
-    if let Some(p) = existing {
-        return Ok(p);
-    }
-
-    sqlx::query_as::<_, Payment>(&format!(
+    let inserted = sqlx::query_as::<_, Payment>(&format!(
         "INSERT INTO payments (
              merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status
          )
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (tx_hash, wallet_address) DO NOTHING
          RETURNING {PAYMENT_COLUMNS}",
     ))
     .bind(payment.merchant_id)
@@ -55,9 +52,24 @@ pub async fn record_deposit(db: &PgPool, payment: NewPayment) -> Result<Payment,
     .bind(&payment.asset)
     .bind(&payment.network)
     .bind(PaymentStatus::Detected)
+    .fetch_optional(db)
+    .await
+    .map_err(PaymentError::Database)?;
+
+    if let Some(payment) = inserted {
+        return Ok((payment, true));
+    }
+
+    let existing = sqlx::query_as::<_, Payment>(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments
+          WHERE tx_hash = $1 AND wallet_address = $2",
+    ))
+    .bind(&payment.tx_hash)
+    .bind(&payment.wallet_address)
     .fetch_one(db)
     .await
-    .map_err(PaymentError::Database)
+    .map_err(PaymentError::Database)?;
+    Ok((existing, false))
 }
 
 #[tracing::instrument(skip_all, err, fields(payment_id = %id))]
