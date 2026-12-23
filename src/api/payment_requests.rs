@@ -1,17 +1,21 @@
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::auth::extractor::AuthUser;
+use crate::client_ip::client_ip;
 use crate::error::{
-    bad_request, bad_request_field, conflict, forbidden, internal, not_found, ApiResult, ErrorCode,
+    bad_request, bad_request_field, conflict, forbidden, internal, not_found, ApiError, ApiResult,
+    ErrorCode,
 };
 use crate::etag;
 use crate::models::{CreatePaymentRequestRequest, PaymentRequest};
@@ -187,13 +191,110 @@ pub async fn qr(
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
-/// Public, cache-friendly status-only poll for customer devices after they
-/// scan a QR. Prefer this over `GET /payment-requests/{id}` when only the
-/// payment outcome is needed.
+/// Requests allowed per client IP per [`STATUS_POLL_WINDOW`] on the public
+/// status endpoint. Customer screens are told to poll every 5–10 seconds
+/// (≤ 12/min), so 60/min leaves room for several open tabs or customers behind
+/// one NAT while making it impractical to scrape request ids.
+pub const STATUS_POLL_LIMIT: u32 = 60;
+/// Length of one counting window for [`STATUS_POLL_LIMIT`].
+pub const STATUS_POLL_WINDOW: Duration = Duration::from_secs(60);
+/// Once the limiter tracks this many IPs, expired entries are swept on the
+/// next insert so memory stays bounded.
+const STATUS_POLL_SWEEP_AT: usize = 10_000;
+
+/// In-process fixed-window rate limiter for the public status endpoint.
+///
+/// Kept in memory rather than in Postgres (unlike `/login`): the endpoint is
+/// hit every few seconds by every waiting customer, so a DB write per poll
+/// would cost more than the read it protects. Each instance enforces its own
+/// limit, which is acceptable for an anti-scraping control.
+pub struct StatusPollLimiter {
+    limit: u32,
+    window: Duration,
+    counters: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+impl StatusPollLimiter {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            counters: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Counts one request from `ip` at `now`. Returns `Err(retry_after_secs)`
+    /// once the request pushes `ip` over the limit for its current window.
+    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if counters.len() >= STATUS_POLL_SWEEP_AT && !counters.contains_key(&ip) {
+            let window = self.window;
+            counters.retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        let entry = counters.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        if entry.1 > self.limit {
+            let remaining = self.window.saturating_sub(now.duration_since(entry.0));
+            Err(remaining.as_secs().max(1))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn status_poll_limiter() -> &'static StatusPollLimiter {
+    static LIMITER: OnceLock<StatusPollLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| StatusPollLimiter::new(STATUS_POLL_LIMIT, STATUS_POLL_WINDOW))
+}
+
+fn status_poll_rate_limited(retry_after_secs: u64) -> Response {
+    // `middleware::retry_after_header` copies `retry_after_secs` into the
+    // `Retry-After` header; set it here too so the handler is self-contained.
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ApiError {
+            error: "too many status polls; slow down".into(),
+            code: ErrorCode::TooManyRequests,
+            field: None,
+            retry_after_secs: Some(retry_after_secs),
+            request_id: None,
+        }),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    response
+}
+
+/// `GET /payment-requests/{id}/status` — public, unauthenticated,
+/// cache-friendly status-only poll for customer devices after they scan a QR.
+/// Returns `{ status, paid_at }`. Prefer this over `GET /payment-requests/{id}`
+/// when only the payment outcome is needed.
+///
+/// Rate limited per client IP ([`STATUS_POLL_LIMIT`] per
+/// [`STATUS_POLL_WINDOW`]) to prevent scraping; over the limit returns `429`
+/// with `Retry-After`.
 pub async fn status(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> ApiResult<impl IntoResponse> {
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> ApiResult<Response> {
+    if let Some(ip) = client_ip(&headers, &extensions, state.trust_proxy_headers) {
+        if let Err(retry_after) = status_poll_limiter().check(ip, Instant::now()) {
+            tracing::info!(
+                event = "status_poll_rate_limited",
+                client_ip = %ip,
+                "payment request status poll rate limit exceeded"
+            );
+            return Ok(status_poll_rate_limited(retry_after));
+        }
+    }
+
     let pr = payment_requests::payment_request_by_id(&state.db, id)
         .await
         .map_err(internal)?
@@ -581,6 +682,44 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_poll_limiter_trips_after_limit_and_resets_next_window() {
+        let limiter = StatusPollLimiter::new(3, Duration::from_secs(60));
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let t0 = Instant::now();
+
+        for _ in 0..3 {
+            assert!(limiter.check(ip, t0).is_ok());
+        }
+        let retry_after = limiter.check(ip, t0).expect_err("4th poll must be limited");
+        assert!((1..=60).contains(&retry_after));
+
+        // A fresh window starts the count over.
+        assert!(limiter.check(ip, t0 + Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn status_poll_limiter_counts_ips_independently() {
+        let limiter = StatusPollLimiter::new(1, Duration::from_secs(60));
+        let a: IpAddr = "203.0.113.11".parse().unwrap();
+        let b: IpAddr = "203.0.113.12".parse().unwrap();
+        let t0 = Instant::now();
+
+        assert!(limiter.check(a, t0).is_ok());
+        assert!(limiter.check(a, t0).is_err());
+        assert!(limiter.check(b, t0).is_ok(), "another IP has its own budget");
+    }
+
+    #[test]
+    fn status_poll_rate_limited_response_carries_retry_after() {
+        let response = status_poll_rate_limited(42);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER).unwrap(),
+            &HeaderValue::from(42u64)
+        );
+    }
 
     fn query_params(uri: &str) -> Vec<(String, String)> {
         let query = uri.split_once('?').unwrap().1;

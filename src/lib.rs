@@ -132,6 +132,9 @@ pub async fn build_state(config: &AppConfig) -> Result<AppState, Box<dyn std::er
         OtpProviderKind::Mock => std::sync::Arc::new(otp::mock::MockOtpProvider),
     };
     let (admin_events, _) = broadcast::channel(256);
+    // Periodically drop expired login rate-limit counters so the
+    // `login_attempts` table cannot grow without bound.
+    services::login_rate_limit::spawn_purge_task(db.clone());
     Ok(AppState {
         db,
         jwt_secret: config.jwt_secret.clone(),

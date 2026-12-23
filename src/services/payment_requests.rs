@@ -42,9 +42,17 @@ const PR_WALLET_COLS: &str = "pr.id, pr.merchant_id, pr.wallet_id, pr.amount_str
                               pr.status, pr.payment_id, pr.expires_at, pr.cancelled_at, pr.created_at,
                               pr.updated_at, pr.description, w.address, w.network";
 
+/// Message returned for a zero or negative `amount_stroops`. Shared by the
+/// service-layer [`PaymentRequestError::InvalidAmount`] and the API error
+/// mapping so both layers report exactly the same text.
+pub const AMOUNT_NOT_POSITIVE_MSG: &str = "amount_stroops must be greater than 0";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentRequestError {
-    #[error("amount_stroops must be positive")]
+    /// Structured validation failure: `amount_stroops <= 0`. Returned instead
+    /// of panicking so callers that bypass the API layer (test helpers,
+    /// background jobs) still get a recoverable error.
+    #[error("{}", AMOUNT_NOT_POSITIVE_MSG)]
     InvalidAmount,
     #[error("amount_stroops must be a whole number of the asset's smallest unit (cNGN: {0} stroops per kobo)")]
     InvalidPrecision(i64),
@@ -65,6 +73,9 @@ pub fn normalise_asset(asset: &str) -> String {
         "XLM".to_string()
     } else {
         asset.to_string()
+    }
+}
+
 /// Returns the smallest-unit size in stroops for an asset, or `None` when the
 /// asset has no sub-stroop precision constraint (e.g. XLM, 7 decimal places).
 fn smallest_unit_stroops(asset: &str) -> Option<i64> {
@@ -141,6 +152,8 @@ pub async fn create_payment_request(
     expires_in_secs: Option<i64>,
     description: Option<String>,
 ) -> Result<PaymentRequest, PaymentRequestError> {
+    // Enforced here, not only at the API layer: a zero or negative amount
+    // would create a request that any deposit over-satisfies.
     if amount_stroops <= 0 {
         return Err(PaymentRequestError::InvalidAmount);
     }
@@ -355,3 +368,56 @@ pub async fn find_pending_by_wallet_and_memo(
          
 
 /* … truncated 6774 chars — edit only what you need near the top … */
+
+#[cfg(test)]
+mod amount_validation_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// Amount validation runs before any query, so a lazy pool that never
+    /// connects is enough to exercise it.
+    fn lazy_pool() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost:5432/aframp")
+            .expect("lazy pool")
+    }
+
+    async fn create_with_amount(
+        amount_stroops: i64,
+    ) -> Result<PaymentRequest, PaymentRequestError> {
+        create_payment_request(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            amount_stroops,
+            "XLM".to_string(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn service_rejects_zero_amount() {
+        let err = create_with_amount(0).await.expect_err("zero must be rejected");
+        assert!(matches!(err, PaymentRequestError::InvalidAmount));
+    }
+
+    #[tokio::test]
+    async fn service_rejects_negative_amount() {
+        for amount in [-1, -10_000_000, i64::MIN] {
+            let err = create_with_amount(amount)
+                .await
+                .expect_err("negative amount must be rejected");
+            assert!(matches!(err, PaymentRequestError::InvalidAmount));
+        }
+    }
+
+    #[test]
+    fn invalid_amount_message_is_shared() {
+        assert_eq!(
+            PaymentRequestError::InvalidAmount.to_string(),
+            AMOUNT_NOT_POSITIVE_MSG
+        );
+    }
+}

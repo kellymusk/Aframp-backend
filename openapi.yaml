@@ -699,6 +699,15 @@ paths:
         polling after a QR payment. Uses the same reported status as the full
         object (an overdue pending request reports `expired`).
 
+        No authentication is required, so a customer's browser can poll it
+        directly after scanning a QR code. The response contains only
+        `status` and, once paid, `paid_at`.
+
+
+        **Rate limiting:** limited to 60 requests per minute per client IP to
+        prevent scraping. Over the limit the endpoint returns `429` with a
+        `Retry-After` header.
+
 
         **Caching and polling:** every 200 response carries
         `Cache-Control: public, max-age=5`, so the status may be cached for up
@@ -728,6 +737,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PaymentRequestStatus' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429':
+          description: Too many status polls from this client IP (60 per minute)
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
 
   /payment-requests/{id}/qr:
     get:
