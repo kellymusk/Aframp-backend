@@ -731,6 +731,12 @@ Auth required. **The core POS action.** Creates a request for a specific amount 
 Errors: `404 "create a wallet before generating payment requests"` if the merchant has no wallet.
 Errors: `400 "create a wallet before generating payment requests"` if the merchant has no wallet. Non-integer `amount_stroops` → `400` with `code: "INVALID_PARAMETERS"` and `field: "amount_stroops"`.
 
+**Optional `Idempotency-Key` header.** Send a client-generated key (a UUID is fine) to make a retried create safe: resubmitting the same key returns the **original request unchanged** — same `id`, `memo` and `sep7_uri` — instead of minting a second request (and a second QR code) for the same order. Keys are scoped per merchant, max 255 characters, and a blank header is treated the same as omitting it. Without the header every call still creates a new request.
+
+```
+Idempotency-Key: 3f2d9c0a-7b41-4e88-9c2a-6d0f5b7e1a44
+```
+
 ### `GET /payment-requests`
 Auth required. The merchant's own requests, **newest first**. Scoped to the authenticated merchant — you cannot see another merchant's requests.
 
@@ -1113,6 +1119,8 @@ UPDATE users SET is_admin = true WHERE email = 'you@example.com';
 
 The `is_admin` flag is baked into the JWT at login, so **re-login after flipping it** — outstanding tokens keep their original value for up to 24h. Then open `/admin` in a browser and sign in with that account.
 
+Beyond the flag itself, admin data is split by `users.admin_role` into financial and personal-data slices — see **Admin role model** below and [`docs/admin-roles.md`](docs/admin-roles.md) for the full matrix.
+
 ### Known limitation: OTP-enabled admin accounts
 
 The `/admin` dashboard's login form uses the old one-step `/login` flow. If the admin account has a `phone_number` set, `/login` now returns an OTP challenge instead of a session, and the dashboard has no code-entry step — it will appear to silently fail to log in.
@@ -1454,6 +1462,22 @@ else { etag = res.headers.get('ETag'); render(await res.json()); }
 ```
 
 ## Webhook delivery timing
+
+Merchant webhooks are retried up to 5 attempts with exponential backoff (1s, 2s, 4s, 8s). Worst-case time from first attempt to final failure is ~15 seconds plus per-request timeouts. Receivers should respond `2xx` quickly and process asynchronously. Pending retries are persisted to `webhook_retry_queue` before each backoff wait and drained by a background worker at startup, so a deploy or crash no longer drops events that were inside the retry window. See `docs/proposals/1447-persistent-webhook-retry-queue.md`.
+
+## Registering merchant webhooks
+
+### `POST /webhooks`
+Auth required. Registers a URL to receive this merchant's outbound events (`payment.confirmed`), delivered signed with `X-Aframp-Signature` (HMAC-SHA256 of the raw body with `WEBHOOK_SECRET`). Body: `{ "url": "https://…" }`. The URL must be absolute `http`/`https` and must not point at localhost or a private/internal address (checked at registration and again at delivery). Registering the same URL twice for the **same merchant** returns `409`.
+
+> **Use merchant-specific webhook URLs.** Uniqueness is enforced per merchant (`UNIQUE (merchant_id, url)`), not globally — two different merchants may register the same URL (e.g. two shops on one shared-hosting platform). That is intentional so independent merchants cannot block each other, but it means a shared endpoint receives each merchant's own event bodies; a compromised shared endpoint is a cross-merchant leak. The backend logs a warning when a second merchant registers an already-used URL. Give every merchant its own webhook path.
+
+### `GET /webhooks`
+Auth required. The merchant's own registered webhooks, paginated with a `limit`/opaque `cursor` keyset (defaults to 50, capped at 100) — same `data`/`next_cursor`/`has_more` page shape as the other list endpoints.
+
+## Admin role model
+
+Admin access is two gates: the `is_admin` flag (checked against the database on every request, not just the JWT), then `users.admin_role`, which splits admin data into a financial slice (`/admin/overview`, `/admin/transactions`, `/admin/withdrawals`, `/admin/payment-requests`) and a personal-data slice (`/admin/users`, `/admin/merchants`, `/admin/wallets`, `/admin/webhooks/health`). A `finance` admin reading a personal-data route — or a `support` admin reading a financial route such as `GET /admin/transactions` — gets `403 FORBIDDEN`; admins with no role recorded keep full access. The full matrix, assignment examples and the route/guard table live in `docs/admin-roles.md`.
 
 Merchant webhooks are attempted up to 5 times, with exponential backoff and jitter between attempts. Receivers should respond `2xx` quickly and process asynchronously.
 

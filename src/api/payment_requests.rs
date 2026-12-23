@@ -56,6 +56,7 @@ pub struct PaymentRequestStatusView {
 pub async fn create(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<PaymentRequestView>> {
     let merchant_id = auth.merchant_id.ok_or_else(|| {
@@ -93,7 +94,27 @@ pub async fn create(
     // scannable/testable today (no cNGN issuer address configured yet).
     let asset = req.asset.unwrap_or_else(|| "XLM".into());
 
-    let pr = payment_requests::create_payment_request(
+    // Optional `Idempotency-Key` (#1648): a network retry from the merchant's
+    // backend must not mint a second request (and a second memo/QR) for the
+    // same order. Same contract as POST /withdrawals: keys are per merchant,
+    // blank is treated as absent, and the length bound matches withdrawals.
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
+    if idempotency_key
+        .as_ref()
+        .is_some_and(|k| k.len() > crate::validation::MAX_IDEMPOTENCY_KEY_LEN)
+    {
+        return Err(bad_request_field(
+            "Idempotency-Key",
+            "must be at most 255 characters",
+        ));
+    }
+
+    let pr = payment_requests::create_payment_request_idempotent(
         &state.db,
         merchant_id,
         wallet.id,
@@ -101,6 +122,7 @@ pub async fn create(
         asset,
         req.expires_in_secs,
         req.description,
+        idempotency_key.as_deref(),
     )
     .await?;
 

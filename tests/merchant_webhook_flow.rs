@@ -394,6 +394,147 @@ async fn dispatch_marks_delivery_failed_after_max_attempts() {
     );
 }
 
+/// #1647: uniqueness on `merchant_webhooks` is (merchant_id, url), so two
+/// different merchants registering the same URL both succeed. Independent
+/// merchants must not be able to block each other's endpoint registration.
+#[tokio::test]
+async fn two_merchants_can_register_the_same_url() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token_a, _) = ensure_merchant(&app, "webhook_shared_a").await;
+    let (token_b, _) = ensure_merchant(&app, "webhook_shared_b").await;
+    let url = format!("https://shared.example.com/hook/{}", uuid::Uuid::new_v4());
+
+    let (status, first) = send(
+        app.clone(),
+        "POST",
+        "/webhooks",
+        Some(&token_a),
+        Some(json!({ "url": url })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first merchant register failed: {first}");
+
+    let (status, second) = send(
+        app.clone(),
+        "POST",
+        "/webhooks",
+        Some(&token_b),
+        Some(json!({ "url": url })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second merchant registering the same URL must not conflict: {second}"
+    );
+    assert_ne!(
+        first["id"], second["id"],
+        "each merchant keeps its own webhook row"
+    );
+    assert_ne!(first["merchant_id"], second["merchant_id"]);
+
+    // The same merchant repeating its own URL still conflicts.
+    let (status, json) = send(
+        app.clone(),
+        "POST",
+        "/webhooks",
+        Some(&token_a),
+        Some(json!({ "url": url })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "per-merchant duplicate must still conflict: {json}"
+    );
+}
+
+/// #1447 / #1649: a retry persisted to `webhook_retry_queue` before a restart
+/// is completed by draining the queue afterwards — nothing is lost when the
+/// process that owed the retry is gone.
+#[tokio::test]
+async fn queued_retries_survive_a_simulated_process_restart() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "webhook_queue_restart").await;
+    let merchant_id: uuid::Uuid = merchant_id.parse().unwrap();
+    let (url, received) = receiver(0).await;
+    send(
+        app.clone(),
+        "POST",
+        "/webhooks",
+        Some(&token),
+        Some(json!({ "url": url })),
+    )
+    .await;
+
+    // The state a crashed process leaves behind: one pending delivery whose
+    // retry was queued (attempt 1 done, attempt 2 due now).
+    let delivery_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO webhook_deliveries (webhook_id, event_type, payload, status, attempts)
+         SELECT id, 'payment.confirmed', '{\"type\":\"payment.confirmed\"}', 'pending', 1
+           FROM merchant_webhooks WHERE merchant_id = $1
+         RETURNING id",
+    )
+    .bind(merchant_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO webhook_retry_queue (webhook_id, delivery_id, event_type, payload, attempt, next_retry_at)
+         SELECT webhook_id, $1, event_type, payload, 1, now() - interval '1 second'
+           FROM webhook_deliveries WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    // The "new process" drains the queue — this is what the background
+    // worker spawned at startup does.
+    let attempted = merchant_webhooks::drain_retry_queue(
+        &state.db,
+        &reqwest::Client::new(),
+        state.webhook_secret.as_str(),
+        fast_retries(3),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempted, 1, "exactly one queued retry should be drained");
+
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM webhook_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "delivered");
+    assert_eq!(attempts, 2, "the queued second attempt is recorded");
+
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhook_retry_queue")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0, "resolved retries leave the queue");
+
+    assert_eq!(received.lock().unwrap().len(), 1, "the event was delivered");
+
+    let attempted_again = merchant_webhooks::drain_retry_queue(
+        &state.db,
+        &reqwest::Client::new(),
+        state.webhook_secret.as_str(),
+        fast_retries(3),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempted_again, 0, "an empty queue drains nothing");
+    assert_eq!(received.lock().unwrap().len(), 1, "no duplicate delivery");
+}
+
 // ---------------------------------------------------------------------------
 // Webhook health: `unhealthy_webhooks` and `GET /admin/webhooks/health` (#1590)
 // ---------------------------------------------------------------------------

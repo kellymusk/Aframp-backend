@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Flipped to `true` on SIGTERM/Ctrl-C so the deposit worker stops between
     // polls instead of being killed mid-deposit.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     let worker = tokio::spawn(aframp::blockchain::worker::run(
         state.clone(),
         config.stellar_horizon_url.clone(),
@@ -63,6 +64,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Purge stale OTP challenges (and the PII they hold) on a schedule; see
     // `spawn_otp_challenge_purge` and docs/SECURITY.md for the retention policy.
     spawn_otp_challenge_purge(state.db.clone());
+
+    // Finish webhook retries that were persisted before a restart (#1447).
+    spawn_webhook_retry_worker(
+        state.db.clone(),
+        aframp::services::merchant_webhooks::delivery_client(),
+        state.webhook_secret.as_str().to_string(),
+    );
 
     // Auth travels as an HttpOnly cookie for browsers, so credentials are on —
     // which means origins must be listed explicitly, never mirrored back.
