@@ -11,6 +11,7 @@ ADRs are append-only — a superseded decision gets a new ADR marked
 | [ADR-002](ADR-002-otp-gated-signup.md) | OTP-gated signup and login (phone-number 2FA) | Accepted |
 | [ADR-003](ADR-003-hmac-otp-storage.md) | HMAC-based OTP code storage (not bcrypt/Argon2) | Accepted |
 | [ADR-004](ADR-004-commit-before-paystack.md) | Commit-before-Paystack withdrawal design | Accepted |
+| [ADR-005](ADR-005-account-deletion.md) | Account deletion anonymizes in place and removes API keys | Accepted |
 
 ## Operational notes
 

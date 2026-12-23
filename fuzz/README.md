@@ -28,15 +28,16 @@ cargo fuzz run fuzz_payment_request
 ## Fuzz Targets
 
 ### fuzz_signup
-Tests JSON body parsing for the `/signup` endpoint:
-- email (String)
-- password (String)  
-- name (String)
+Deserializes the real `SignupRequest` and runs the same validators `/signup` does:
+- password complexity (`validate_password`): accepted exactly when all four rules hold, one message per failed rule
+- email (`is_valid_email`, `normalize_email` idempotence)
+- name and phone number (`validate_name`, `normalize_ng_phone_number`)
 
 ### fuzz_login
-Tests JSON body parsing for the `/login` endpoint:
-- email (String)
-- password (String)
+Deserializes the real `LoginRequest` and exercises the code around the database in `/login`:
+- pre-DB validation (`is_valid_email`, `normalize_email`, `MAX_PASSWORD_LEN`)
+- the IP rate-limit key: derived from the rightmost `X-Forwarded-For` entry (`rightmost_forwarded`, `ip_key`), which a client-supplied prefix must not change
+- the account lockout rules (`users::lockout_check`, `users::record_failure`), driven as a series of attempts with a moving clock so locks both hold and expire
 
 ### fuzz_payment_request
 Tests JSON body parsing for the `/payment-requests` endpoint:

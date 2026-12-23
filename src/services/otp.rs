@@ -245,12 +245,12 @@ pub async fn verify(
         "SELECT id, purpose, user_id, pending_email, pending_password_hash, pending_name,
                 phone_number, code_hash, attempts, max_attempts, expires_at, consumed_at,
                 last_sent_at, created_at
-           FROM otp_challenges WHERE id = $1",
+           FROM otp_challenges
+          WHERE id = $1 AND consumed_at IS NULL",
     )
     .bind(challenge_id)
     .fetch_optional(db)
     .await?
-    .filter(|c| c.consumed_at.is_none())
     .ok_or(OtpError::ChallengeNotFound)?;
 
     if Utc::now() > challenge.expires_at {

@@ -1,3 +1,7 @@
+//! Keyset pagination over HTTP. The `*_stable_under_concurrent_inserts` tests
+//! cover the guarantee documented in `src/pagination.rs`: rows inserted while
+//! a client is paging never duplicate or displace rows on later pages.
+
 mod common;
 
 use axum::http::StatusCode;
@@ -39,6 +43,75 @@ async fn create_payment_request(app: &axum::Router, token: &str) -> String {
     created["id"].as_str().unwrap().to_string()
 }
 
+async fn insert_transaction(db: &sqlx::PgPool, merchant_id: &str, wallet: &Value) -> String {
+    let (id,): (String,) = sqlx::query_as(
+        "INSERT INTO payments
+           (merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status)
+         VALUES ($1::uuid, $2::uuid, $3, $4, 1000, 'XLM', 'stellar', 'confirmed')
+         RETURNING id::text",
+    )
+    .bind(merchant_id)
+    .bind(wallet["id"].as_str().unwrap())
+    .bind(wallet["address"].as_str().unwrap())
+    .bind(format!("tx_page_{}", uuid::Uuid::new_v4().simple()))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    id
+}
+
+async fn insert_withdrawal(db: &sqlx::PgPool, merchant_id: &str) -> String {
+    let (id,): (String,) = sqlx::query_as(
+        "INSERT INTO withdrawals (merchant_id, amount_stroops, asset, status)
+         VALUES ($1::uuid, 1000000, 'cNGN', 'completed')
+         RETURNING id::text",
+    )
+    .bind(merchant_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn transaction_pages_are_stable_under_concurrent_inserts() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "page_tx").await;
+    let (status, wallet) = send(
+        app.clone(),
+        "POST",
+        "/wallet/create",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet create failed: {wallet}");
+
+    let mut original = Vec::new();
+    for _ in 0..5 {
+        original.push(insert_transaction(&state.db, &merchant_id, &wallet).await);
+    }
+    original.reverse(); // newest first, as the API lists them
+
+    let mut newest = String::new();
+    let (mut seen, mut cursor) = page(&app, &token, "/transactions", None).await;
+    while let Some(c) = cursor {
+        newest = insert_transaction(&state.db, &merchant_id, &wallet).await;
+        let (ids, next) = page(&app, &token, "/transactions", Some(&c)).await;
+        seen.extend(ids);
+        cursor = next;
+    }
+
+    assert_eq!(
+        seen, original,
+        "pages must return each original row exactly once, newest first"
+    );
+    // The inserted rows are visible to the API: a fresh scan starts with one.
+    let (fresh, _) = page(&app, &token, "/transactions", None).await;
+    assert_eq!(fresh[0], newest);
+}
+
 #[tokio::test]
 async fn payment_request_pages_are_stable_under_concurrent_inserts() {
     let state = state().await;
@@ -75,6 +148,36 @@ async fn payment_request_pages_are_stable_under_concurrent_inserts() {
         seen, original,
         "pages must return each original row exactly once, newest first"
     );
+}
+
+#[tokio::test]
+async fn withdrawal_pages_are_stable_under_concurrent_inserts() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "page_wd_ins").await;
+
+    let mut original = Vec::new();
+    for _ in 0..5 {
+        original.push(insert_withdrawal(&state.db, &merchant_id).await);
+    }
+    original.reverse(); // newest first, as the API lists them
+
+    let mut newest = String::new();
+    let (mut seen, mut cursor) = page(&app, &token, "/withdrawals", None).await;
+    while let Some(c) = cursor {
+        newest = insert_withdrawal(&state.db, &merchant_id).await;
+        let (ids, next) = page(&app, &token, "/withdrawals", Some(&c)).await;
+        seen.extend(ids);
+        cursor = next;
+    }
+
+    assert_eq!(
+        seen, original,
+        "pages must return each original row exactly once, newest first"
+    );
+    // The inserted rows are visible to the API: a fresh scan starts with one.
+    let (fresh, _) = page(&app, &token, "/withdrawals", None).await;
+    assert_eq!(fresh[0], newest);
 }
 
 #[tokio::test]
