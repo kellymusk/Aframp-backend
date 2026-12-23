@@ -343,6 +343,21 @@ pub async fn transactions(
     }))
 }
 
+pub async fn transaction_by_id(
+    db: &PgPool,
+    id: Uuid,
+) -> Result<Option<AdminTransactionRow>, sqlx::Error> {
+    sqlx::query_as::<_, AdminTransactionRow>(
+        "SELECT p.id, p.merchant_id, m.name AS merchant_name, p.wallet_address, p.tx_hash,
+                p.amount_stroops, p.asset, p.network, p.status, p.confirmations,
+                p.created_at, p.updated_at, p.flagged
+         FROM payments p
+         JOIN merchants m ON m.id = p.merchant_id
+         WHERE p.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
 /// One payment in the same shape as a [`transactions`] row, or `None` when no
 /// payment has this id.
 pub async fn payment(db: &PgPool, id: Uuid) -> Result<Option<AdminTransactionRow>, sqlx::Error> {

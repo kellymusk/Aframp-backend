@@ -1551,6 +1551,42 @@ async fn withdrawal_fee_endpoint_reports_fee_and_net() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
 }
 
+/// #1655 — fee preview: explicit cNGN asset returns a valid fee quote.
+#[tokio::test]
+async fn withdrawal_fee_with_explicit_cngn_asset() {
+    let state = state().await;
+    let app = aframp::router(state);
+    let (status, json) = send(
+        app,
+        "GET",
+        "/withdrawal-fee?amount_stroops=5000000000&asset=cNGN",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["asset"], "cNGN");
+    assert_eq!(json["fee_stroops"], 1_000_000_000);
+    assert_eq!(json["net_amount_stroops"], 4_000_000_000i64);
+}
+
+/// #1655 — fee preview: an unsupported asset returns 400.
+#[tokio::test]
+async fn withdrawal_fee_with_unsupported_asset_returns_400() {
+    let state = state().await;
+    let app = aframp::router(state);
+    let (status, json) = send(
+        app,
+        "GET",
+        "/withdrawal-fee?amount_stroops=5000000000&asset=XLM",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["code"], "INVALID_PARAMETERS");
+}
+
 /// #1004 — GET /withdrawals/{id} is merchant-scoped: another merchant's id is a 404.
 #[tokio::test]
 async fn get_withdrawal_by_id_is_scoped_to_the_merchant() {

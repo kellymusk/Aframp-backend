@@ -188,6 +188,7 @@ pub async fn transactions(
     Ok(Json(page))
 }
 
+pub async fn transaction_by_id(
 /// `GET /admin/payments/{id}` — one payment, in the same shape as a
 /// `GET /admin/transactions` row.
 pub async fn payment(
@@ -196,6 +197,11 @@ pub async fn payment(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminTransactionRow>> {
     admin.require_financials()?;
+    let row = admin::transaction_by_id(&state.db, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found(ErrorCode::TransactionNotFound, "transaction not found"))?;
+    Ok(Json(row))
     let payment = admin::payment(&state.db, id)
         .await
         .map_err(internal)?
