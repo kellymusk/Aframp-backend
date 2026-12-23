@@ -277,6 +277,34 @@ pub async fn wallets(
     }))
 }
 
+/// Returns a cursor-paginated wallet list scoped to one merchant.
+pub async fn merchant_wallets(
+    db: &PgPool,
+    merchant_id: Uuid,
+    limit: i64,
+    cursor: Option<Cursor>,
+) -> Result<Page<AdminWalletRow>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, AdminWalletRow>(
+        "SELECT w.id, w.merchant_id, m.name AS merchant_name, w.address, w.network, w.created_at
+           FROM wallets w
+           JOIN merchants m ON m.id = w.merchant_id
+          WHERE w.merchant_id = $1
+            AND ($2::timestamptz IS NULL OR (w.created_at, w.id) < ($2, $3::uuid))
+          ORDER BY w.created_at DESC, w.id DESC
+          LIMIT $4",
+    )
+    .bind(merchant_id)
+    .bind(cursor.as_ref().map(|c| c.created_at))
+    .bind(cursor.as_ref().map(|c| c.id))
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await?;
+    Ok(Page::new(rows, limit, |r| Cursor {
+        created_at: r.created_at,
+        id: r.id,
+    }))
+}
+
 pub async fn transactions(
     db: &PgPool,
     limit: i64,

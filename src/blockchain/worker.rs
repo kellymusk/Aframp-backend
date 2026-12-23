@@ -11,6 +11,10 @@ use crate::models::{NewPayment, UpdateBalance, UpdatePaymentStatus};
 use crate::services::{balances, merchant_webhooks, payment_requests, payments, wallets};
 use crate::AppState;
 
+/// Maximum number of wallet cursors retained while polling. Keeping this
+/// bounded makes worker memory scale with a batch rather than wallet count.
+const WALLET_POLL_BATCH_SIZE: usize = 100;
+
 pub async fn run(
     state: Arc<AppState>,
     horizon_url: String,
@@ -100,16 +104,34 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
 
     use futures_util::TryStreamExt;
     let skip = listener.skipped_addresses();
-    let address_cursors: Vec<AddressCursor> = wallets::pollable_wallet_addresses(db, &skip)
+    let mut address_stream = wallets::pollable_wallet_addresses(db, &skip)
         .map_ok(|(address, cursor)| AddressCursor { address, cursor })
-        .try_collect()
+        ;
+    while let Some(address_cursors) = address_stream
+        .try_next()
         .await
-        .map_err(|e| e.to_string())?;
-    if address_cursors.is_empty() {
-        return Ok(());
+        .map_err(|e| e.to_string())?
+    {
+        // The query stream is consumed incrementally, so this vector never
+        // grows with the total number of merchant wallets.
+        let mut batch = vec![address_cursors];
+        while batch.len() < WALLET_POLL_BATCH_SIZE {
+            match address_stream.try_next().await.map_err(|e| e.to_string())? {
+                Some(address_cursor) => batch.push(address_cursor),
+                None => break,
+            }
+        }
+        let results = listener.fetch_deposits_since(&batch).await?;
+        process_poll_results(db, results, anomaly_thresholds).await;
     }
+    promote_and_notify(db, min_confirmations, webhook_secret).await
+}
 
-    let results = listener.fetch_deposits_since(&address_cursors).await?;
+async fn process_poll_results(
+    db: &PgPool,
+    results: Vec<crate::blockchain::stellar::AddressPollResult>,
+    anomaly_thresholds: DepositAnomalyThresholds,
+) {
     for result in results {
         // Track deposit-processing outcomes separately from cursor-advance
         // failures. A deposit that genuinely fails to process must keep the
@@ -148,7 +170,6 @@ pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
             tracing::warn!(error = %err, address = %result.address, "failed to persist poll cursor");
         }
     }
-    promote_and_notify(db, min_confirmations, webhook_secret).await
 }
 
 /// Second pass: every verified deposit gains one confirmation per poll pass,
@@ -316,14 +337,20 @@ async fn process_deposit(db: &PgPool, d: DetectedDeposit) -> Result<(), String> 
         amount_stroops: d.amount_stroops,
         memo: d.memo.clone(),
     };
-    let payment = match payments::insert_deposit(db, &new_payment).await {
-        Ok(p) => p,
+    let (payment, is_new) = match payments::record_deposit_if_new(db, new_payment).await {
+        Ok(result) => result,
         Err(err) => {
-            // Duplicate tx hash: already processed on an earlier poll.
-            tracing::debug!(error = %err, tx_hash = %d.tx_hash, "deposit already recorded");
-            return Ok(());
+            return Err(err.to_string());
         }
     };
+
+    // Deduplication is scoped to (tx_hash, wallet_address). A replay to the
+    // same wallet is ignored before any balance mutation; the same hash at a
+    // different wallet remains a legitimate, separately credited deposit.
+    if !is_new {
+        tracing::debug!(tx_hash = %d.tx_hash, address = %d.address, "deposit already recorded");
+        return Ok(());
+    }
 
     // Evaluate the anomaly check *before* crediting so a flagged deposit can
     // be held in `pending` rather than landing directly in `available`.

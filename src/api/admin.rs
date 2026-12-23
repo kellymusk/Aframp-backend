@@ -134,6 +134,27 @@ pub async fn wallets(
     Ok(Json(page))
 }
 
+/// `GET /admin/merchants/{id}/wallets` — wallets belonging to one merchant.
+pub async fn merchant_wallets(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(merchant_id): Path<Uuid>,
+    Query(params): Query<ListParams>,
+) -> ApiResult<Json<Page<AdminWalletRow>>> {
+    admin.require_pii()?;
+    let cursor = match params.cursor.as_deref() {
+        Some(raw) => Some(
+            Cursor::decode(raw)
+                .ok_or_else(|| bad_request(ErrorCode::InvalidParameters, "invalid cursor"))?,
+        ),
+        None => None,
+    };
+    let page = admin::merchant_wallets(&state.db, merchant_id, params.admin_limit(), cursor)
+        .await
+        .map_err(internal)?;
+    Ok(Json(page))
+}
+
 pub async fn transactions(
     State(state): State<AppState>,
     admin: AdminUser,

@@ -44,6 +44,15 @@ Scaling out requires first moving Stellar polling to a singleton job and the
 rate limiter to a shared store (e.g. Redis) — don't raise `max_instances`
 before that.
 
+### Wallet polling memory
+
+The deposit worker reads pollable wallet cursors from PostgreSQL in bounded
+100-wallet batches. It finishes Horizon requests and cursor updates for one
+batch before reading the next, so the worker's address-list memory is O(100)
+instead of O(total wallets). Horizon request concurrency remains controlled by
+`POLL_CONCURRENCY`; increasing the wallet count therefore increases poll time,
+not the worker's peak address-list memory.
+
 ---
 
 ## 1. Cloudflare Containers
@@ -89,7 +98,18 @@ npx wrangler secret put PAYSTACK_SECRET_KEY
 npx wrangler secret put TERMII_API_KEY
 npx wrangler secret put TERMII_SENDER_ID
 npx wrangler secret put TERMII_WEBHOOK_SECRET
+npx wrangler secret put AFRAMP_EDGE_SECRET       # shared secret for Worker callers
 ```
+
+The Cloudflare Worker is the only public entry point in a Containers deploy.
+Every client request must include `X-Aframp-Edge-Secret`; requests without the
+secret are rejected at the edge and never reach the backend container. Keep
+this value in a secret manager and rotate it when clients are rotated. The
+Worker removes the client-provided header before forwarding and overwrites
+`X-Forwarded-For` with Cloudflare's `CF-Connecting-IP`, preventing callers from
+spoofing the address used by backend audit and rate-limit logic. The scheduled
+health keepalive calls the container directly and is not exposed through this
+authenticated public path.
 
 > **Known gap — check before deploying.** A Worker secret only reaches the
 > Rust process if `cloudflare/worker.ts` forwards it in `AframpContainer.envVars`.
