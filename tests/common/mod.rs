@@ -134,6 +134,8 @@ pub async fn try_state() -> Result<AppState, TestDbError> {
         webhook_allow_private_targets: true,
         // Unreachable on purpose: tests never talk to a real Horizon.
         stellar_horizon_url: Arc::new("http://127.0.0.1:9".to_string()),
+        is_production: false,
+        deposit_anomaly_thresholds: Default::default(),
     })
 }
 

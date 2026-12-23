@@ -5,7 +5,10 @@ use aframp::blockchain::worker::poll_once;
 use axum::http::StatusCode;
 use serde_json::json;
 
-use common::{ensure_merchant, send, send_with_response_headers, state, MockBlockchainListener};
+use common::{
+    ensure_merchant, send, send_with_headers, send_with_response_headers, state,
+    MockBlockchainListener,
+};
 
 async fn create_wallet(app: &axum::Router, token: &str) {
     let (status, json) = send(
@@ -651,6 +654,69 @@ async fn status_endpoint_404_for_unknown_id() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(json["code"], "PAYMENT_REQUEST_NOT_FOUND");
+}
+
+/// Customer-side flow: a browser that scanned the QR code polls
+/// `GET /payment-requests/{id}/status` with no credentials at all, and is
+/// throttled once it exceeds the per-IP limit.
+#[tokio::test]
+async fn status_endpoint_unauthenticated_polling_is_rate_limited() {
+    // Must match `api::payment_requests::STATUS_POLL_LIMIT`.
+    const STATUS_POLL_LIMIT: usize = 60;
+
+    let mut state = state().await;
+    // Identify the client by X-Forwarded-For so the test controls its IP.
+    state.trust_proxy_headers = true;
+    let app = aframp::router(state.clone());
+    let (token, _) = ensure_merchant(&app, "pr_status_rate_limit").await;
+    create_wallet(&app, &token).await;
+
+    let (status, created) = send(
+        app.clone(),
+        "POST",
+        "/payment-requests",
+        Some(&token),
+        Some(json!({ "amount_stroops": 10_000_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/payment-requests/{id}/status");
+
+    // A unique IP per run, so other tests sharing the limiter don't interfere.
+    let suffix = uuid::Uuid::new_v4().as_u128() as u16;
+    let ip = format!("2001:db8::{suffix:x}");
+    let headers = [("x-forwarded-for", ip.as_str())];
+
+    for _ in 0..STATUS_POLL_LIMIT {
+        let (status, body) =
+            send_with_headers(app.clone(), "GET", &uri, None, None, &headers).await;
+        assert_eq!(status, StatusCode::OK, "unauthenticated poll failed: {body}");
+        assert_eq!(body["status"], "pending");
+        assert!(body.get("paid_at").is_none() || body["paid_at"].is_null());
+    }
+
+    let (status, body) = send_with_headers(app.clone(), "GET", &uri, None, None, &headers).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected throttling: {body}"
+    );
+    assert_eq!(body["code"], "TOO_MANY_REQUESTS");
+    assert!(body["retry_after_secs"].as_u64().unwrap_or(0) >= 1);
+
+    // Another client is unaffected.
+    let other = format!("2001:db8:1::{suffix:x}");
+    let (status, _) = send_with_headers(
+        app.clone(),
+        "GET",
+        &uri,
+        None,
+        None,
+        &[("x-forwarded-for", other.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

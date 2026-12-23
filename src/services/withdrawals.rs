@@ -10,6 +10,19 @@ use crate::models::{NewWithdrawal, Withdrawal};
 use crate::payments::{PaymentProvider, PayoutRequest, PayoutResult, PayoutVerification};
 
 /// Columns selected for a [`Withdrawal`] row.
+///
+/// # Data-handling warning
+///
+/// This projection includes the **raw, unmasked** `account_number` (NUBAN).
+/// Every query built from these columns returns a [`Withdrawal`] whose
+/// `account_number` field holds the full account number. That is required for
+/// the payout and reconciliation paths, which must send the real number to the
+/// payment provider.
+///
+/// Any other caller — especially anything that serializes a `Withdrawal` into
+/// an API response (merchant-facing or admin) — **must mask** the account
+/// number at the API boundary before it leaves the process. See
+/// `docs/nuban-data-handling.md` for the policy.
 const WITHDRAWAL_COLUMNS: &str = "id, merchant_id, amount_stroops, asset, status, provider, provider_reference, bank_code, account_number, failure_reason, idempotency_key, created_at, updated_at";
 
 /// 1 unit of a Stellar asset = 10,000,000 stroops; 1 Naira = 100 kobo.
@@ -32,8 +45,12 @@ const PAYSTACK_FEE_STROOPS: i64 = PAYSTACK_FLAT_FEE_KOBO * STROOPS_PER_KOBO;
 pub enum WithdrawalError {
     #[error("insufficient available balance")]
     InsufficientBalance,
-    #[error("withdrawals are only supported for the cNGN asset")]
+    #[error("withdrawals are only supported for the cNGN or XLM assets")]
     UnsupportedAsset,
+    #[error("destination_address is required for XLM withdrawals")]
+    InvalidDestinationAddress,
+    #[error("bank_code and account_number are required for cNGN withdrawals")]
+    MissingBankDetails,
     #[error("amount_stroops must be a whole number of kobo (a multiple of {STROOPS_PER_KOBO})")]
     InvalidAmountPrecision,
     #[error("bank account could not be verified: {0}")]
@@ -162,6 +179,7 @@ pub async fn create_withdrawal(
     withdrawal: NewWithdrawal,
     daily_limit_stroops: Option<i64>,
 ) -> Result<Withdrawal, WithdrawalError> {
+    if withdrawal.asset != "cNGN" && withdrawal.asset != "XLM" {
     create_withdrawal_idempotent(db, provider, withdrawal, None, daily_limit_stroops).await
 }
 
@@ -188,10 +206,6 @@ pub async fn create_withdrawal_idempotent(
     if withdrawal.asset != "cNGN" {
         return Err(WithdrawalError::UnsupportedAsset);
     }
-    if withdrawal.amount_stroops % STROOPS_PER_KOBO != 0 {
-        return Err(WithdrawalError::InvalidAmountPrecision);
-    }
-    let amount_kobo = withdrawal.amount_stroops / STROOPS_PER_KOBO;
 
     // Hard requirement: resolve the account *before* debiting the balance or
     // creating the withdrawal row. A failed resolution aborts here, so no
@@ -199,6 +213,31 @@ pub async fn create_withdrawal_idempotent(
     verify_bank_account(provider, &withdrawal.bank_code, &withdrawal.account_number).await?;
 
     let mut tx = db.begin().await?;
+    let amount_for_provider = match withdrawal.asset.as_str() {
+        "cNGN" => {
+            if withdrawal.amount_stroops % STROOPS_PER_KOBO != 0 {
+                return Err(WithdrawalError::InvalidAmountPrecision);
+            }
+            let bank_code = withdrawal.bank_code.as_deref().unwrap_or("").trim().to_string();
+            let account_number = withdrawal.account_number.as_deref().unwrap_or("").trim().to_string();
+            if bank_code.is_empty() || account_number.is_empty() {
+                return Err(WithdrawalError::MissingBankDetails);
+            }
+            let amount_kobo = withdrawal.amount_stroops / STROOPS_PER_KOBO;
+            (Some(bank_code), Some(account_number), None, amount_kobo.to_string())
+        }
+        "XLM" => {
+            let destination = withdrawal
+                .destination_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(WithdrawalError::InvalidDestinationAddress)?
+                .to_string();
+            (None, None, Some(destination), withdrawal.amount_stroops.to_string())
+        }
+        _ => unreachable!(),
+    };
 
     let updated = sqlx::query(
         "UPDATE balances
@@ -219,13 +258,19 @@ pub async fn create_withdrawal_idempotent(
 
     // Checked after the debit so the balance row lock serializes concurrent
     // withdrawals for this merchant — two requests can't both slip under it.
+    //
+    // The day boundary is computed in UTC (`now() AT TIME ZONE 'UTC'`) so this
+    // query and `withdrawals_today_stroops` agree on the same boundary
+    // regardless of the server's local timezone. Using the two-argument
+    // `date_trunc('day', now())` would truncate in the server's local zone and
+    // could let a merchant exceed the daily limit near midnight.
     if let Some(limit) = daily_limit_stroops {
         let today: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(amount_stroops), 0)::bigint
                FROM withdrawals
               WHERE merchant_id = $1
                 AND status <> 'failed'
-                AND created_at >= date_trunc('day', now(), 'UTC')",
+                AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
         )
         .bind(withdrawal.merchant_id)
         .fetch_one(&mut *tx)
@@ -239,6 +284,48 @@ pub async fn create_withdrawal_idempotent(
 
     let w = sqlx::query_as::<_, Withdrawal>(&format!(
         "INSERT INTO withdrawals (
+             merchant_id, amount_stroops, asset, status, bank_code, account_number, destination_address
+         )
+         VALUES ($1, $2, $3, 'pending', $4, $5, $6)
+         RETURNING id, merchant_id, amount_stroops, asset, status, provider,
+                   provider_reference, bank_code, account_number, destination_address,
+                   failure_reason, created_at, updated_at",
+    )
+    .bind(withdrawal.merchant_id)
+    .bind(withdrawal.amount_stroops)
+    .bind(&withdrawal.asset)
+    .bind(amount_for_provider.0)
+    .bind(amount_for_provider.1)
+    .bind(amount_for_provider.2)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let payout = match withdrawal.asset.as_str() {
+        "cNGN" => {
+            provider
+                .create_payout(&PayoutRequest {
+                    bank_code: amount_for_provider.0.clone(),
+                    account_number: amount_for_provider.1.clone(),
+                    destination_address: None,
+                    amount: amount_for_provider.3.clone(),
+                    reference: w.id.to_string(),
+                })
+                .await
+        }
+        "XLM" => {
+            provider
+                .create_stellar_payout(&PayoutRequest {
+                    bank_code: None,
+                    account_number: None,
+                    destination_address: amount_for_provider.2.clone(),
+                    amount: amount_for_provider.3.clone(),
+                    reference: w.id.to_string(),
+                })
+                .await
+        }
+        _ => unreachable!(),
              merchant_id, amount_stroops, asset, status, bank_code, account_number,
              idempotency_key
          )
@@ -298,6 +385,34 @@ pub async fn create_withdrawal_idempotent(
 
     match payout {
         Ok(result) => {
+            sqlx::query_as::<_, Withdrawal>(
+                "UPDATE withdrawals
+                    SET provider = $2, provider_reference = $3, status = $4, updated_at = now()
+                  WHERE id = $1
+                  RETURNING id, merchant_id, amount_stroops, asset, status, provider,
+                            provider_reference, bank_code, account_number, destination_address,
+                            failure_reason, created_at, updated_at",
+            )
+            .bind(w.id)
+            .bind(&result.provider)
+            .bind(&result.provider_reference)
+            .bind(&result.status)
+            .fetch_one(db)
+            .await
+            .map_err(WithdrawalError::Database)
+        }
+        Err(err) => {
+            let mut refund_tx = db.begin().await?;
+            sqlx::query(
+                "UPDATE balances
+                    SET available = available + $2, updated_at = now()
+                  WHERE merchant_id = $1 AND asset = $3",
+            )
+            .bind(withdrawal.merchant_id)
+            .bind(withdrawal.amount_stroops)
+            .bind(&withdrawal.asset)
+            .execute(&mut *refund_tx)
+            .await?;
             // The transfer has already gone out, so a failed write here must not
             // be swallowed: retry transient DB errors, and if they persist, log
             // enough for an operator to reconcile the row by hand.
@@ -382,6 +497,7 @@ async fn refund_failed_payout(
     .await?
     .rows_affected();
     if flipped == 1 {
+        crate::metrics::inc_withdrawal_failures();
         sqlx::query(
             "UPDATE balances
                 SET available = available + $2, updated_at = now()
@@ -417,13 +533,17 @@ async fn record_payout(
 
 /// Total of a merchant's withdrawals today (UTC) that count toward the daily
 /// limit: everything except failed (refunded) attempts.
+///
+/// The day boundary is computed in UTC (`now() AT TIME ZONE 'UTC'`) so it
+/// matches the check in `create_withdrawal_idempotent` regardless of the
+/// server's local timezone.
 pub async fn withdrawals_today_stroops(db: &PgPool, merchant_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(amount_stroops), 0)
            FROM withdrawals
           WHERE merchant_id = $1
             AND status <> 'failed'
-            AND created_at >= date_trunc('day', now(), 'UTC')",
+            AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
     )
     .bind(merchant_id)
     .fetch_one(db)
@@ -434,6 +554,13 @@ pub async fn withdrawals_today_stroops(db: &PgPool, merchant_id: Uuid) -> Result
 /// is part of the query rather than checked afterwards so another merchant's
 /// row is indistinguishable from a row that does not exist — an IDOR probe
 /// learns nothing from the 404.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] carries the **raw, unmasked** `account_number`.
+/// Callers that surface this row to a client (e.g. the merchant-facing API)
+/// must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(withdrawal_id = %id, merchant_id = %merchant_id))]
 pub async fn withdrawal_by_id_for_merchant(
     db: &PgPool,
@@ -485,11 +612,17 @@ pub async fn find_by_idempotency_key(
 /// Paystack as the transfer reference) or, failing that, the transfer code.
 /// When `event` is given, the raw payload is recorded in `webhook_events`;
 /// a repeat delivery of an already-recorded event changes nothing.
+///
+/// `status` is a typed [`WithdrawalStatus`] so only valid values can reach the
+/// `withdrawals.status` column; map raw provider strings with
+/// [`WithdrawalStatus::from_provider_status`]. A non-terminal status moves the
+/// withdrawal to `processing` without a refund, and `pending` is never written
+/// back by a webhook.
 pub async fn reconcile_withdrawal_status(
     db: &PgPool,
     reference: Option<&str>,
     provider_reference: Option<&str>,
-    status: &str,
+    status: WithdrawalStatus,
     failure_reason: Option<&str>,
     event: Option<(&str, &serde_json::Value)>,
 ) -> Result<Option<Withdrawal>, sqlx::Error> {
@@ -548,9 +681,22 @@ pub async fn reconcile_withdrawal_status(
         return Ok(Some(current));
     }
 
-    let refund = matches!(status, "failed" | "reversed");
+    // Webhooks only ever move a withdrawal forward: an unexpected or
+    // non-terminal status leaves it in flight as `processing`.
+    let status = if status.is_terminal() {
+        status
+    } else {
+        WithdrawalStatus::Processing
+    };
+    let failure_reason = if status == WithdrawalStatus::Failed {
+        failure_reason
+    } else {
+        None
+    };
+    let refund = status == WithdrawalStatus::Failed;
 
     if refund {
+        crate::metrics::inc_withdrawal_failures();
         sqlx::query(
             "UPDATE balances
                 SET available = available + $2, updated_at = now()
@@ -583,6 +729,13 @@ pub async fn reconcile_withdrawal_status(
 /// `Page::new` can tell whether another page follows; pass the previous
 /// page's last `(created_at, id)` as `cursor` to continue. Rows inserted while
 /// a client is paging land before the cursor and can't shift later pages.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 pub async fn withdrawals_by_merchant_cursor(
     db: &PgPool,
     merchant_id: Uuid,
@@ -605,12 +758,24 @@ pub async fn withdrawals_by_merchant_cursor(
     .await
 }
 
+/// Recent withdrawals for a merchant, newest first.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. Callers that surface these rows to a client (merchant or
+/// admin) must mask the account number before serialization; see
+/// `docs/nuban-data-handling.md`.
 #[tracing::instrument(skip_all, err, fields(merchant_id = %merchant_id, limit))]
 pub async fn withdrawals_by_merchant(
     db: &PgPool,
     merchant_id: Uuid,
     limit: i64,
 ) -> Result<Vec<Withdrawal>, sqlx::Error> {
+    sqlx::query_as::<_, Withdrawal>(
+        "SELECT id, merchant_id, amount_stroops, asset, status, provider,
+                provider_reference, bank_code, account_number, destination_address,
+                failure_reason, created_at, updated_at
     sqlx::query_as::<_, Withdrawal>(&format!(
         "SELECT {WITHDRAWAL_COLUMNS}
            FROM withdrawals
@@ -626,6 +791,13 @@ pub async fn withdrawals_by_merchant(
 
 /// In-flight withdrawals (`pending`, or `processing` at the provider) created
 /// before `now - older_than`, oldest first, for reconciliation.
+///
+/// # Data-handling warning
+///
+/// The returned [`Withdrawal`] rows carry the **raw, unmasked**
+/// `account_number`. This is intended for internal reconciliation only; any
+/// caller that surfaces these rows to a client must mask the account number
+/// before serialization; see `docs/nuban-data-handling.md`.
 pub async fn find_pending_withdrawals_older_than(
     db: &PgPool,
     older_than: chrono::Duration,
@@ -743,6 +915,7 @@ pub async fn reconcile_single_withdrawal(
             .rows_affected();
 
             if updated > 0 {
+                crate::metrics::inc_withdrawal_failures();
                 sqlx::query(
                     "UPDATE balances
                         SET available = available + $2, updated_at = now()
@@ -784,6 +957,7 @@ pub async fn reconcile_single_withdrawal(
             .rows_affected();
 
             if updated > 0 {
+                crate::metrics::inc_withdrawal_failures();
                 sqlx::query(
                     "UPDATE balances
                         SET available = available + $2, updated_at = now()
@@ -869,4 +1043,30 @@ pub async fn reconcile_pending_withdrawals(
     provider: &dyn PaymentProvider,
 ) -> Result<ReconciliationReport, sqlx::Error> {
     reconcile_pending_withdrawals_with_age(db, provider, chrono::Duration::minutes(10)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daily-limit query in `create_withdrawal_idempotent` and
+    /// `withdrawals_today_stroops` must compute the same UTC day boundary.
+    /// Both SQL statements are checked to use the UTC-aligned `date_trunc`
+    /// expression rather than the server-local two-argument form.
+    #[test]
+    fn daily_limit_queries_use_same_utc_day_boundary() {
+        let source = include_str!("withdrawals.rs");
+        let utc_boundary = "date_trunc('day', now() AT TIME ZONE 'UTC')";
+        let local_boundary = "date_trunc('day', now())";
+
+        let utc_count = source.matches(utc_boundary).count();
+        assert!(
+            utc_count >= 2,
+            "expected both daily-limit queries to use `{utc_boundary}`, found {utc_count}"
+        );
+        assert!(
+            !source.contains(local_boundary),
+            "found non-UTC `{local_boundary}` day boundary in withdrawals.rs"
+        );
+    }
 }

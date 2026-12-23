@@ -277,6 +277,8 @@ struct OperationRecord {
     #[serde(default)]
     claimant: Option<ClaimantInfo>,
     #[serde(default)]
+    claimants: Vec<Claimant>,
+    #[serde(default)]
     transaction: Option<EmbeddedTransaction>,
 }
 
@@ -286,6 +288,12 @@ struct OperationRecord {
 #[derive(Debug, Deserialize)]
 struct ClaimantInfo {
     destination: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Claimant {
+    #[serde(default)]
+    destination: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +412,38 @@ fn record_to_deposit(record: OperationRecord, address: &str) -> Option<DetectedD
     };
     let amount_str = amount_str?;
 
+        let amount_str: Option<&str> = match record.op_type.as_str() {
+            "create_account" if record.account.as_deref() == Some(address) => {
+                record.starting_balance.as_deref()
+            }
+            "payment" | "path_payment_strict_receive" | "path_payment_strict_send"
+                if record.to.as_deref() == Some(address) =>
+            {
+                record.amount.as_deref()
+            }
+            "claimable_balance_created"
+                if record
+                    .claimants
+                    .iter()
+                    .any(|claimant| claimant.destination.as_deref() == Some(address)) =>
+            {
+                record.amount.as_deref()
+            }
+            _ => None,
+        };
+        let Some(amount_str) = amount_str else { continue };
+
+        let amount_stroops = match parse_amount_to_stroops(amount_str) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    tx_hash = %record.transaction_hash,
+                    "skipping deposit with unparseable amount"
+                );
+                continue;
+            }
+        };
     let amount_stroops = match parse_amount_to_stroops(amount_str) {
         Ok(v) => v,
         Err(err) => {

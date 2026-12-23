@@ -5,7 +5,8 @@ use crate::models::status::PaymentStatus;
 use crate::models::{NewPayment, Payment, UpdatePaymentStatus};
 
 /// Columns selected for a [`Payment`] row.
-const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, flagged";
+const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, flagged, payment_type";
+const PAYMENT_COLUMNS: &str = "id, merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network, status, confirmations, created_at, updated_at, confirmed_at, flagged";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {
@@ -314,6 +315,247 @@ pub async fn merchant_notification_prefs(
     db: &PgPool,
     merchant_id: Uuid,
 ) -> Result<Option<MerchantNotificationPrefs>, sqlx::Error> {
-    sqlx
+    sqlx::query_as::<_, MerchantNotificationPrefs>(
+        "SELECT merchant_id, email, deposit_email_enabled, unsubscribe_token
+           FROM merchant_notification_prefs
+          WHERE merchant_id = $1",
+    )
+    .bind(merchant_id)
+    .fetch_optional(db)
+    .await
+}
 
-/* … truncated 3703 chars — edit only what you need near the top … */
+/// Opts a merchant in (or out) of deposit email notifications. Creates the
+/// preferences row on first call, generating a stable unsubscribe token.
+pub async fn set_deposit_email_enabled(
+    db: &PgPool,
+    merchant_id: Uuid,
+    email: &str,
+    enabled: bool,
+) -> Result<MerchantNotificationPrefs, sqlx::Error> {
+    sqlx::query_as::<_, MerchantNotificationPrefs>(
+        "INSERT INTO merchant_notification_prefs (
+             merchant_id, email, deposit_email_enabled, unsubscribe_token
+         )
+         VALUES ($1, $2, $3, gen_random_uuid())
+         ON CONFLICT (merchant_id) DO UPDATE
+            SET email = EXCLUDED.email,
+                deposit_email_enabled = EXCLUDED.deposit_email_enabled,
+                updated_at = now()
+         RETURNING merchant_id, email, deposit_email_enabled, unsubscribe_token",
+    )
+    .bind(merchant_id)
+    .bind(email)
+    .bind(enabled)
+    .fetch_one(db)
+    .await
+}
+
+/// Disables deposit email notifications using the opaque unsubscribe token
+/// from the email link. Returns `true` when a matching opt-in was disabled.
+/// This is the GDPR-compliant one-click unsubscribe path and requires no
+/// authentication.
+pub async fn unsubscribe_deposit_email(db: &PgPool, token: Uuid) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE merchant_notification_prefs
+            SET deposit_email_enabled = false, updated_at = now()
+          WHERE unsubscribe_token = $1
+            AND deposit_email_enabled = true",
+    )
+    .bind(token)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Adds one confirmation to every deposit still waiting in `verified`. Called
+/// once per poll pass, so `confirmations` counts passes since detection.
+pub async fn age_verified_deposits(db: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE payments SET confirmations = confirmations + 1, updated_at = now()
+          WHERE status = 'verified'",
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// Promotes every verified deposit with at least `min_confirmations` to
+/// `confirmed`, moving its amount from `pending` to `available` in the same
+/// transaction. Returns the promoted payments.
+///
+/// The balance UPDATE is guarded (#1414): if no balance row exists for the
+/// `(merchant_id, asset)` pair that payment's transaction is rolled back, so a
+/// payment is never promoted to `confirmed` while its funds silently fail to
+/// land in `available`. The payment stays `verified` and is retried on the
+/// next pass.
+pub async fn promote_confirmed(
+    db: &PgPool,
+    min_confirmations: i32,
+) -> Result<Vec<Payment>, sqlx::Error> {
+    let ready = sqlx::query_as::<_, Payment>(&format!(
+        "SELECT {PAYMENT_COLUMNS}
+           FROM payments
+          WHERE status = 'verified' AND confirmations >= $1",
+    ))
+    .bind(min_confirmations)
+    .fetch_all(db)
+    .await?;
+
+    let mut promoted = Vec::new();
+    for p in ready {
+        let mut tx = db.begin().await?;
+        // Guarded on status so a concurrent pass can't promote it twice.
+        let updated = sqlx::query_as::<_, Payment>(&format!(
+            "UPDATE payments SET status = 'confirmed', updated_at = now()
+              WHERE id = $1 AND status = 'verified'
+              RETURNING {PAYMENT_COLUMNS}",
+        ))
+        .bind(p.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(updated) = updated else {
+            tx.rollback().await?;
+            continue;
+        };
+        let credited = sqlx::query(
+            "UPDATE balances
+                SET available = available + $3, pending = pending - $3, updated_at = now()
+              WHERE merchant_id = $1 AND asset = $2",
+        )
+        .bind(p.merchant_id)
+        .bind(&p.asset)
+        .bind(p.amount_stroops)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if credited != 1 {
+            tracing::error!(
+                payment_id = %p.id,
+                merchant_id = %p.merchant_id,
+                asset = %p.asset,
+                rows_affected = credited,
+                "promote_confirmed: balance row missing; rolling back promotion"
+            );
+            tx.rollback().await?;
+            continue;
+        }
+        tx.commit().await?;
+        promoted.push(updated);
+    }
+    Ok(promoted)
+}
+
+/// One UTC day's confirmed-payment totals for one asset.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct DailyPaymentAggregate {
+    pub date: chrono::NaiveDate,
+    pub count: i64,
+    pub total_stroops: i64,
+    pub asset: String,
+}
+
+impl From<&DailyPaymentAggregate> for DailyAssetTotal {
+    fn from(row: &DailyPaymentAggregate) -> Self {
+        DailyAssetTotal {
+            asset: row.asset.clone(),
+            day: row.date,
+            total_stroops: row.total_stroops,
+            count: row.count,
+        }
+    }
+}
+
+/// Confirmed payments for `merchant_id` created in `[start, end)`, grouped by
+/// UTC calendar day and asset, oldest day first. Days with no payments are
+/// absent rather than zero-filled.
+pub async fn daily_confirmed_totals(
+    db: &PgPool,
+    merchant_id: Uuid,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<DailyPaymentAggregate>, sqlx::Error> {
+    sqlx::query_as::<_, DailyPaymentAggregate>(
+        "SELECT (created_at AT TIME ZONE 'UTC')::date AS date,
+                COUNT(*) AS count,
+                SUM(amount_stroops)::bigint AS total_stroops,
+                asset
+           FROM payments
+          WHERE merchant_id = $1 AND status = 'confirmed'
+            AND created_at >= $2 AND created_at < $3
+          GROUP BY 1, asset
+          ORDER BY 1, asset",
+    )
+    .bind(merchant_id)
+    .bind(start)
+    .bind(end)
+    .fetch_all(db)
+    .await
+}
+
+/// Marks a payment as anomalous for admin review.
+pub async fn flag_payment(db: &PgPool, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE payments SET flagged = true, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Total of a merchant's `asset` deposits recorded in the last hour, including
+/// the one just recorded.
+pub async fn deposits_in_last_hour(
+    db: &PgPool,
+    merchant_id: Uuid,
+    asset: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount_stroops), 0)::bigint FROM payments
+          WHERE merchant_id = $1 AND asset = $2 AND created_at > now() - interval '1 hour'",
+    )
+    .bind(merchant_id)
+    .bind(asset)
+    .fetch_one(db)
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(asset: &str, day: &str, total_stroops: i64, count: i64) -> DailyAssetTotal {
+        DailyAssetTotal {
+            asset: asset.to_string(),
+            day: day.parse().unwrap(),
+            total_stroops,
+            count,
+        }
+    }
+
+    #[test]
+    fn summarize_daily_totals_rolls_up_per_asset() {
+        let summary = summarize_daily_totals(vec![
+            row("cNGN", "2026-06-02", 300, 2),
+            row("XLM", "2026-06-02", 50, 1),
+            row("cNGN", "2026-06-01", 200, 1),
+            row("XLM", "2026-06-01", 25, 3),
+        ]);
+
+        assert_eq!(summary.len(), 2);
+        // Largest volume first.
+        assert_eq!(summary[0].asset, "cNGN");
+        assert_eq!(summary[0].total_stroops, 500);
+        assert_eq!(summary[0].count, 3);
+        let days: Vec<_> = summary[0].days.iter().map(|d| d.day.to_string()).collect();
+        assert_eq!(days, ["2026-06-01", "2026-06-02"]);
+
+        assert_eq!(summary[1].asset, "XLM");
+        assert_eq!(summary[1].total_stroops, 75);
+        assert_eq!(summary[1].count, 4);
+    }
+
+    #[test]
+    fn summarize_daily_totals_of_nothing_is_empty() {
+        assert!(summarize_daily_totals(Vec::new()).is_empty());
+    }
+}

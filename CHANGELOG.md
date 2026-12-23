@@ -17,6 +17,12 @@ headings.
 ## [Unreleased]
 
 ### Added
+- `GET /analytics/payments/summary`: confirmed payment count plus per-asset
+  volume, count and per-day breakdown for a `from`/`to` window (#1593).
+- `payment_type` (`deposit` | `sweep`) on `GET /transactions` rows and as the
+  last CSV export column, backed by migration `0040_payment_type.sql` (#1591).
+- `threshold` query parameter on `GET /admin/webhooks/health`, which is now
+  routed (#1590).
 - Email verification for new accounts, with expiring verification tokens and
   authenticated email changes held pending until the new address is verified.
 - Role-based admin access (`super_admin`, `support`, and `finance`).
@@ -70,6 +76,8 @@ headings.
   `path_payment_strict_*`.
 
 ### Changed
+- The `/admin` dashboard CSP script hash is now a compile-time constant
+  instead of being computed on first request and cached (#1592).
 - Deposit correlation: the worker now matches incoming payments to payment
   requests via Stellar transaction memo (Horizon queried with
   `join=transactions`) instead of amount alone.

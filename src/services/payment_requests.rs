@@ -42,9 +42,17 @@ const PR_WALLET_COLS: &str = "pr.id, pr.merchant_id, pr.wallet_id, pr.amount_str
                               pr.status, pr.payment_id, pr.expires_at, pr.cancelled_at, pr.created_at,
                               pr.updated_at, pr.description, w.address, w.network";
 
+/// Message returned for a zero or negative `amount_stroops`. Shared by the
+/// service-layer [`PaymentRequestError::InvalidAmount`] and the API error
+/// mapping so both layers report exactly the same text.
+pub const AMOUNT_NOT_POSITIVE_MSG: &str = "amount_stroops must be greater than 0";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentRequestError {
-    #[error("amount_stroops must be positive")]
+    /// Structured validation failure: `amount_stroops <= 0`. Returned instead
+    /// of panicking so callers that bypass the API layer (test helpers,
+    /// background jobs) still get a recoverable error.
+    #[error("{}", AMOUNT_NOT_POSITIVE_MSG)]
     InvalidAmount,
     #[error("amount_stroops must be a whole number of the asset's smallest unit (cNGN: {0} stroops per kobo)")]
     InvalidPrecision(i64),
@@ -65,6 +73,9 @@ pub fn normalise_asset(asset: &str) -> String {
         "XLM".to_string()
     } else {
         asset.to_string()
+    }
+}
+
 /// Returns the smallest-unit size in stroops for an asset, or `None` when the
 /// asset has no sub-stroop precision constraint (e.g. XLM, 7 decimal places).
 fn smallest_unit_stroops(asset: &str) -> Option<i64> {
@@ -141,6 +152,8 @@ pub async fn create_payment_request(
     expires_in_secs: Option<i64>,
     description: Option<String>,
 ) -> Result<PaymentRequest, PaymentRequestError> {
+    // Enforced here, not only at the API layer: a zero or negative amount
+    // would create a request that any deposit over-satisfies.
     if amount_stroops <= 0 {
         return Err(PaymentRequestError::InvalidAmount);
     }
@@ -267,12 +280,28 @@ pub async fn payment_requests_by_merchant(
     .await
 }
 
+/// Escapes `LIKE` wildcards (`%`, `_`) and the escape character itself so a
+/// merchant-supplied search term is matched literally.
+fn escape_like(term: &str) -> String {
+    let mut escaped = String::with_capacity(term.len());
+    for c in term.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
 
 /// Keyset-paginated variant of [`payment_requests_by_merchant`]. Orders by
 /// `(created_at, id)` DESC so concurrent inserts can't shift rows across
 /// pages the way an OFFSET-based scan can. `status` filters on the status the
 /// API reports (see [`effective_status`]), so `expired` and `cancelled` match
 /// requests whose stored row still says `pending`.
+/// requests whose stored row still says `pending`. `description` is a
+/// case-insensitive prefix match (e.g. an order number), with `LIKE`
+/// wildcards in the term matched literally.
+#[allow(clippy::too_many_arguments)]
 pub async fn payment_requests_by_merchant_cursor(
     db: &PgPool,
     merchant_id: Uuid,
@@ -281,6 +310,9 @@ pub async fn payment_requests_by_merchant_cursor(
     include_cancelled: bool,
     status: Option<&str>,
 ) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
+    description: Option<&str>,
+) -> Result<Vec<PaymentRequestWithWallet>, sqlx::Error> {
+    let description_pattern = description.map(|d| format!("{}%", escape_like(d)));
     sqlx::query_as::<_, PaymentRequestWithWallet>(&format!(
         "SELECT {PR_WALLET_COLS}
            FROM payment_requests pr
@@ -294,12 +326,16 @@ pub async fn payment_requests_by_merchant_cursor(
                       ELSE pr.status END = $5)
           ORDER BY pr.created_at DESC, pr.id DESC
           LIMIT $6"
+            AND ($6::text IS NULL OR pr.description ILIKE $6 ESCAPE '\\')
+          ORDER BY pr.created_at DESC, pr.id DESC
+          LIMIT $7"
     ))
     .bind(merchant_id)
     .bind(include_cancelled)
     .bind(cursor.as_ref().map(|c| c.created_at))
     .bind(cursor.as_ref().map(|c| c.id))
     .bind(status)
+    .bind(description_pattern)
     .bind(limit + 1)
     .fetch_all(db)
     .await
@@ -440,6 +476,7 @@ pub async fn find_pending_by_wallet_and_memo(
             AND (pr.asset = $3 OR (pr.asset = 'native' AND $3 = 'XLM'))
             AND pr.status = 'pending'
             AND pr.cancelled_at IS NULL
+            AND pr.expires_at > now()
           LIMIT 1"
     ))
     .bind(wallet_address)
@@ -447,4 +484,60 @@ pub async fn find_pending_by_wallet_and_memo(
     .bind(&asset)
     .fetch_optional(db)
     .await
+}
+         
+
+/* … truncated 6774 chars — edit only what you need near the top … */
+
+#[cfg(test)]
+mod amount_validation_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// Amount validation runs before any query, so a lazy pool that never
+    /// connects is enough to exercise it.
+    fn lazy_pool() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost:5432/aframp")
+            .expect("lazy pool")
+    }
+
+    async fn create_with_amount(
+        amount_stroops: i64,
+    ) -> Result<PaymentRequest, PaymentRequestError> {
+        create_payment_request(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            amount_stroops,
+            "XLM".to_string(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn service_rejects_zero_amount() {
+        let err = create_with_amount(0).await.expect_err("zero must be rejected");
+        assert!(matches!(err, PaymentRequestError::InvalidAmount));
+    }
+
+    #[tokio::test]
+    async fn service_rejects_negative_amount() {
+        for amount in [-1, -10_000_000, i64::MIN] {
+            let err = create_with_amount(amount)
+                .await
+                .expect_err("negative amount must be rejected");
+            assert!(matches!(err, PaymentRequestError::InvalidAmount));
+        }
+    }
+
+    #[test]
+    fn invalid_amount_message_is_shared() {
+        assert_eq!(
+            PaymentRequestError::InvalidAmount.to_string(),
+            AMOUNT_NOT_POSITIVE_MSG
+        );
+    }
 }

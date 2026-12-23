@@ -25,10 +25,10 @@ replacement for safe logging at the source.
 
 The `/admin` HTML response must include a Content-Security-Policy that limits
 resources to the application origin, disables plugins with `object-src 'none'`,
-and prevents framing with `frame-ancestors 'none'`. Any inline scripts must use
-a cryptographically random nonce generated for that response, and the same nonce
-must appear in the CSP and each permitted script element. Do not use
-`'unsafe-inline'` in `script-src`. The response must also include
+and prevents framing with `frame-ancestors 'none'`. The dashboard's single
+inline script is allowed by its SHA-256 hash, computed at compile time (see
+[`docs/SECURITY.md`](docs/SECURITY.md#admin-dashboard-content-security-policy)).
+Do not use `'unsafe-inline'` in `script-src`. The response must also include
 `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 It is sent with `Cache-Control: no-store` so a proxy or CDN never serves a
 stale copy of the inline script after a fix ships (see `docs/SECURITY.md`).

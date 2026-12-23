@@ -265,3 +265,145 @@ async fn preflight_from_evil_https_origin_has_no_acao_header() {
     let (_, headers) = preflight(app, "/me", "https://evil.example.com", "GET").await;
     assert!(headers.get("access-control-allow-origin").is_none());
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// #1597: Access-Control-Allow-Origin is restricted to the configured origins
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Routes that rely on the HttpOnly session cookie (or a bearer token) — the
+/// ones where an overly permissive CORS policy would let any site make
+/// credentialed requests on a signed-in user's behalf.
+const CREDENTIALED_ROUTES: &[(&str, &str)] = &[
+    ("/me", "GET"),
+    ("/balance", "GET"),
+    ("/wallet/create", "POST"),
+    ("/withdraw", "POST"),
+    ("/webhooks", "GET"),
+    ("/auth/refresh", "POST"),
+    ("/auth/change-password", "POST"),
+];
+
+/// Origins that must never be granted CORS access when only
+/// [`ALLOWED_ORIGIN`] is configured: unrelated sites, `null` (sandboxed
+/// iframes / `file://`), and look-alikes that differ from the allowed origin
+/// only by scheme, port, or a suffix/prefix on the host.
+const UNAUTHORIZED_ORIGINS: &[&str] = &[
+    BLOCKED_ORIGIN,
+    "https://evil.example.com",
+    "null",
+    "https://localhost:3001",
+    "http://localhost:3002",
+    "http://localhost:30011",
+    "http://localhost:3001.evil.example.com",
+    "http://evil-localhost:3001",
+];
+
+fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The ACAO header on every credentialed route, for both the preflight and the
+/// actual request, is the exact configured origin and never the `*` wildcard
+/// (browsers refuse `*` with credentials, and a policy that emitted it would
+/// signal the allowlist had been bypassed).
+#[tokio::test]
+async fn acao_is_never_wildcard_on_credentialed_routes() {
+    let state = state().await;
+    let bare_app = aframp::router(state.clone());
+    let (token, _) = ensure_merchant(&bare_app, "cors_no_wildcard").await;
+    let app = cors_app(state, &[ALLOWED_ORIGIN]);
+
+    for &(uri, method) in CREDENTIALED_ROUTES {
+        let (status, headers) = preflight(app.clone(), uri, ALLOWED_ORIGIN, method).await;
+        assert!(status.is_success(), "{method} {uri} preflight failed: {status}");
+        let acao = header_str(&headers, "access-control-allow-origin");
+        assert_ne!(acao, Some("*"), "{method} {uri} preflight must not answer `*`");
+        assert_eq!(
+            acao,
+            Some(ALLOWED_ORIGIN),
+            "{method} {uri} preflight must echo the configured origin"
+        );
+    }
+
+    for &(uri, method) in CREDENTIALED_ROUTES.iter().filter(|(_, m)| *m == "GET") {
+        let (_, headers) = cross_origin_get(app.clone(), uri, ALLOWED_ORIGIN, Some(&token)).await;
+        let acao = header_str(&headers, "access-control-allow-origin");
+        assert_ne!(acao, Some("*"), "{method} {uri} must not answer `*`");
+        assert_eq!(acao, Some(ALLOWED_ORIGIN), "{method} {uri}");
+    }
+}
+
+/// A request from an origin outside the allowlist must not be granted access:
+/// the ACAO header is either absent or names some other origin, never the
+/// requesting one and never `*`. Covers look-alike origins that a naive
+/// prefix/suffix match would wrongly accept.
+#[tokio::test]
+async fn unauthorized_origin_gets_no_matching_acao_header() {
+    let state = state().await;
+    let bare_app = aframp::router(state.clone());
+    let (token, _) = ensure_merchant(&bare_app, "cors_unauthorized").await;
+    let app = cors_app(state, &[ALLOWED_ORIGIN]);
+
+    for &origin in UNAUTHORIZED_ORIGINS {
+        for &(uri, method) in CREDENTIALED_ROUTES {
+            let (_, headers) = preflight(app.clone(), uri, origin, method).await;
+            let acao = header_str(&headers, "access-control-allow-origin");
+            assert!(
+                acao.is_none() || (acao != Some(origin) && acao != Some("*")),
+                "preflight {method} {uri} from {origin} must not be allowed; ACAO = {acao:?}"
+            );
+        }
+
+        let (_, headers) = cross_origin_get(app.clone(), "/me", origin, Some(&token)).await;
+        let acao = header_str(&headers, "access-control-allow-origin");
+        assert!(
+            acao.is_none() || (acao != Some(origin) && acao != Some("*")),
+            "GET /me from {origin} must not be allowed; ACAO = {acao:?}"
+        );
+    }
+}
+
+/// `Access-Control-Allow-Credentials: true` is sent only alongside the allowed
+/// origin. An unauthorized origin must never see it, on preflight or on the
+/// actual request, so a browser will never attach the session cookie for it.
+#[tokio::test]
+async fn credentials_header_is_only_sent_to_the_allowed_origin() {
+    let state = state().await;
+    let bare_app = aframp::router(state.clone());
+    let (token, _) = ensure_merchant(&bare_app, "cors_credentials").await;
+    let app = cors_app(state, &[ALLOWED_ORIGIN]);
+
+    let (_, headers) = preflight(app.clone(), "/me", ALLOWED_ORIGIN, "GET").await;
+    assert_eq!(
+        header_str(&headers, "access-control-allow-credentials"),
+        Some("true")
+    );
+    assert_eq!(
+        header_str(&headers, "access-control-allow-origin"),
+        Some(ALLOWED_ORIGIN),
+        "ACAC: true must be paired with the exact allowed origin"
+    );
+
+    let (_, headers) = cross_origin_get(app.clone(), "/me", ALLOWED_ORIGIN, Some(&token)).await;
+    assert_eq!(
+        header_str(&headers, "access-control-allow-credentials"),
+        Some("true")
+    );
+
+    for &origin in UNAUTHORIZED_ORIGINS {
+        for &(uri, method) in CREDENTIALED_ROUTES {
+            let (_, headers) = preflight(app.clone(), uri, origin, method).await;
+            assert!(
+                headers.get("access-control-allow-credentials").is_none(),
+                "preflight {method} {uri} from {origin} must not receive \
+                 Access-Control-Allow-Credentials"
+            );
+        }
+
+        let (_, headers) = cross_origin_get(app.clone(), "/me", origin, Some(&token)).await;
+        assert!(
+            headers.get("access-control-allow-credentials").is_none(),
+            "GET /me from {origin} must not receive Access-Control-Allow-Credentials"
+        );
+    }
+}

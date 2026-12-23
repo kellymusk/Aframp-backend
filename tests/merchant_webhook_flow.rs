@@ -120,11 +120,111 @@ async fn register_and_list_webhooks() {
 
     let (status, list) = send(app.clone(), "GET", "/webhooks", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "list failed: {list}");
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["url"], "https://merchant.example.com/aframp");
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["url"], "https://merchant.example.com/aframp");
+    assert_eq!(list["has_more"], false);
+    assert!(list["next_cursor"].is_null());
 
     let (status, _) = send(app.clone(), "GET", "/webhooks", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// #1594: `GET /webhooks` pages with a `(created_at, id)` keyset cursor. A
+/// page boundary must stay stable when new webhooks are registered between
+/// page requests: no row is skipped or repeated, and rows inserted after the
+/// first page was fetched appear only after the existing ones.
+#[tokio::test]
+async fn list_pagination_is_stable_under_concurrent_inserts() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "webhook_list_cursor").await;
+    let merchant_id: uuid::Uuid = merchant_id.parse().unwrap();
+
+    sqlx::query("DELETE FROM merchant_webhooks WHERE merchant_id = $1")
+        .bind(merchant_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..5 {
+        let hook = merchant_webhooks::register(
+            &state.db,
+            merchant_id,
+            &format!("https://merchant.example.com/hook/{i}"),
+            true,
+        )
+        .await
+        .unwrap();
+        expected.push(hook.id.to_string());
+    }
+
+    let (status, page1) = send(app.clone(), "GET", "/webhooks?limit=2", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "page 1 failed: {page1}");
+    assert_eq!(page1["has_more"], true);
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor").to_owned();
+
+    // Concurrent inserts between page requests.
+    let inserts = (5..8).map(|i| {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            merchant_webhooks::register(
+                &db,
+                merchant_id,
+                &format!("https://merchant.example.com/hook/{i}"),
+                true,
+            )
+            .await
+            .unwrap()
+        })
+    });
+    for handle in inserts {
+        handle.await.unwrap();
+    }
+
+    let mut seen: Vec<String> = page1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = Some(cursor);
+    while let Some(c) = next {
+        let (status, page) = send(
+            app.clone(),
+            "GET",
+            &format!("/webhooks?limit=2&cursor={c}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "page failed: {page}");
+        seen.extend(
+            page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["id"].as_str().unwrap().to_owned()),
+        );
+        next = page["next_cursor"].as_str().map(str::to_owned);
+    }
+
+    assert_eq!(seen.len(), 8, "every webhook is listed exactly once: {seen:?}");
+    let mut deduped = seen.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(deduped.len(), seen.len(), "no webhook repeated across pages");
+    assert_eq!(&seen[..5], &expected[..], "pre-existing rows keep their order");
+
+    let (status, _) = send(
+        app.clone(),
+        "GET",
+        "/webhooks?cursor=not-a-cursor",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "malformed cursor is rejected");
 }
 
 #[tokio::test]
@@ -138,6 +238,8 @@ async fn register_rejects_private_targets_by_default() {
         "http://127.0.0.1:8080/hook",
         "http://localhost/hook",
         "http://169.254.169.254/latest/meta-data",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "http://10.0.0.5/hook",
         "http://[::1]/hook",
     ] {
@@ -289,4 +391,251 @@ async fn dispatch_marks_delivery_failed_after_max_attempts() {
         last_error.as_deref(),
         Some("HTTP 500 Internal Server Error")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Webhook health: `unhealthy_webhooks` and `GET /admin/webhooks/health` (#1590)
+// ---------------------------------------------------------------------------
+
+const THRESHOLD: usize = merchant_webhooks::UNHEALTHY_FAILURE_THRESHOLD as usize;
+
+/// Registers a fresh webhook (unique URL, so results from earlier runs can't
+/// leak in) for the merchant and records `history` as its deliveries, oldest
+/// first, one minute apart. Returns the webhook URL.
+async fn webhook_with_history(db: &sqlx::PgPool, merchant_id: &str, history: &[&str]) -> String {
+    let url = format!(
+        "https://hooks.example.com/{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let webhook_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO merchant_webhooks (merchant_id, url) VALUES ($1::uuid, $2) RETURNING id",
+    )
+    .bind(merchant_id)
+    .bind(&url)
+    .fetch_one(db)
+    .await
+    .expect("insert webhook");
+
+    let n = history.len() as i32;
+    for (i, status) in history.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries
+               (webhook_id, event_type, payload, status, attempts, created_at, updated_at)
+             VALUES ($1, 'payment.confirmed', '{}', $2, 1,
+                     now() - make_interval(mins => $3), now() - make_interval(mins => $3))",
+        )
+        .bind(webhook_id)
+        .bind(*status)
+        .bind(n - i as i32)
+        .execute(db)
+        .await
+        .expect("insert delivery");
+    }
+    url
+}
+
+fn failures(n: usize) -> Vec<&'static str> {
+    vec!["failed"; n]
+}
+
+/// The four health scenarios from #1590, each on its own fresh webhook.
+struct HealthFixture {
+    at_threshold: String,
+    below_threshold: String,
+    no_deliveries: String,
+    recovered: String,
+}
+
+async fn health_fixture(db: &sqlx::PgPool, app: &axum::Router, seed: &str) -> HealthFixture {
+    let (_, merchant_id) = ensure_merchant(app, seed).await;
+    let mut recovered = failures(THRESHOLD);
+    recovered.push("delivered");
+    HealthFixture {
+        at_threshold: webhook_with_history(db, &merchant_id, &failures(THRESHOLD)).await,
+        below_threshold: webhook_with_history(db, &merchant_id, &failures(THRESHOLD - 1)).await,
+        no_deliveries: webhook_with_history(db, &merchant_id, &[]).await,
+        recovered: webhook_with_history(db, &merchant_id, &recovered).await,
+    }
+}
+
+async fn unhealthy_urls(db: &sqlx::PgPool, threshold: Option<i64>) -> Vec<String> {
+    merchant_webhooks::unhealthy_webhooks(db, threshold)
+        .await
+        .expect("unhealthy_webhooks")
+        .into_iter()
+        .map(|w| w.url)
+        .collect()
+}
+
+#[tokio::test]
+async fn webhook_with_exactly_threshold_failures_is_unhealthy() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_at_threshold").await;
+
+    let rows = merchant_webhooks::unhealthy_webhooks(&state.db, None)
+        .await
+        .unwrap();
+    let row = rows
+        .iter()
+        .find(|w| w.url == f.at_threshold)
+        .expect("a webhook with exactly THRESHOLD consecutive failures must be reported");
+    assert_eq!(row.consecutive_failures, THRESHOLD as i64);
+}
+
+#[tokio::test]
+async fn webhook_one_failure_short_of_threshold_is_healthy() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_below_threshold").await;
+
+    let urls = unhealthy_urls(&state.db, None).await;
+    assert!(
+        !urls.contains(&f.below_threshold),
+        "THRESHOLD - 1 failures must not be reported"
+    );
+}
+
+#[tokio::test]
+async fn webhook_with_no_deliveries_is_healthy() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_no_deliveries").await;
+
+    let urls = unhealthy_urls(&state.db, None).await;
+    assert!(
+        !urls.contains(&f.no_deliveries),
+        "a webhook with no deliveries must not be reported"
+    );
+}
+
+#[tokio::test]
+async fn webhook_whose_latest_delivery_succeeded_is_healthy() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_recovered").await;
+
+    let urls = unhealthy_urls(&state.db, None).await;
+    assert!(
+        !urls.contains(&f.recovered),
+        "a webhook whose most recent delivery succeeded must not be reported"
+    );
+}
+
+#[tokio::test]
+async fn unhealthy_webhooks_honours_threshold_override() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_override").await;
+
+    // Lowering the threshold by one pulls in the THRESHOLD - 1 webhook.
+    let urls = unhealthy_urls(&state.db, Some(THRESHOLD as i64 - 1)).await;
+    assert!(urls.contains(&f.at_threshold));
+    assert!(urls.contains(&f.below_threshold));
+    assert!(!urls.contains(&f.no_deliveries));
+    assert!(!urls.contains(&f.recovered));
+
+    // Raising it above the run length excludes everything here.
+    let urls = unhealthy_urls(&state.db, Some(THRESHOLD as i64 + 1)).await;
+    assert!(!urls.contains(&f.at_threshold));
+    assert!(!urls.contains(&f.below_threshold));
+}
+
+/// Logs in as an admin through the real login + OTP flow (the `is_admin`
+/// claim is only baked into tokens issued after the flag is set).
+async fn admin_token(app: &axum::Router, db: &sqlx::PgPool) -> String {
+    let (_, merchant_id) = ensure_merchant(app, "webhook_health_admin").await;
+    let (email, phone): (String, String) = sqlx::query_as(
+        "UPDATE users SET is_admin = true, admin_role = 'super_admin'
+          WHERE id = (SELECT user_id FROM merchants WHERE id = $1::uuid)
+          RETURNING email, phone_number",
+    )
+    .bind(&merchant_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+
+    let (status, challenge) = send(
+        app.clone(),
+        "POST",
+        "/login",
+        None,
+        Some(json!({ "email": email, "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin login failed: {challenge}");
+    let code = common::extract_otp_code(
+        &aframp::otp::mock::last_message_for(&phone).expect("login should send an OTP"),
+    );
+    let (status, verified) = send(
+        app.clone(),
+        "POST",
+        "/verify-otp",
+        None,
+        Some(json!({ "challenge_id": challenge["challenge_id"], "code": code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin verify-otp failed: {verified}");
+    verified["token"].as_str().unwrap().to_string()
+}
+
+fn urls_in(body: &serde_json::Value) -> Vec<String> {
+    body.as_array()
+        .unwrap_or_else(|| panic!("expected an array: {body}"))
+        .iter()
+        .map(|row| row["url"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn admin_webhooks_health_uses_default_threshold() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_admin_default").await;
+    let token = admin_token(&app, &state.db).await;
+
+    let (status, body) = send(app, "GET", "/admin/webhooks/health", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let urls = urls_in(&body);
+    assert!(urls.contains(&f.at_threshold), "{body}");
+    assert!(!urls.contains(&f.below_threshold), "{body}");
+    assert!(!urls.contains(&f.no_deliveries), "{body}");
+    assert!(!urls.contains(&f.recovered), "{body}");
+
+    let row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"] == f.at_threshold.as_str())
+        .unwrap();
+    assert_eq!(row["consecutive_failures"].as_i64(), Some(THRESHOLD as i64));
+    assert!(row["last_failure_at"].is_string(), "{row}");
+}
+
+#[tokio::test]
+async fn admin_webhooks_health_accepts_threshold_parameter() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let f = health_fixture(&state.db, &app, "webhook_health_admin_param").await;
+    let token = admin_token(&app, &state.db).await;
+
+    let uri = format!("/admin/webhooks/health?threshold={}", THRESHOLD - 1);
+    let (status, body) = send(app.clone(), "GET", &uri, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let urls = urls_in(&body);
+    assert!(urls.contains(&f.at_threshold), "{body}");
+    assert!(urls.contains(&f.below_threshold), "{body}");
+    assert!(!urls.contains(&f.no_deliveries), "{body}");
+    assert!(!urls.contains(&f.recovered), "{body}");
+
+    let (status, body) = send(
+        app,
+        "GET",
+        "/admin/webhooks/health?threshold=0",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "INVALID_PARAMETERS");
 }

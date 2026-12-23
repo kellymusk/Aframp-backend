@@ -10,6 +10,11 @@ pub struct Balance {
     pub available: i64,
     pub pending: i64,
     pub updated_at: DateTime<Utc>,
+    /// When the most recent confirmed deposit for this asset was credited, or
+    /// `None` if none has been. Unlike `updated_at`, withdrawals and other
+    /// balance changes leave it alone. Always serialized (as `null` when
+    /// unset) so clients can rely on the field being present.
+    pub last_deposit_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,0 +1,36 @@
+name: Clippy
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [dev-backend]
+
+jobs:
+  clippy:
+    name: cargo clippy -D warnings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+
+      # Clippy lints a whole crate, not one module, so this covers
+      # `src/api/auth.rs` (#1595) along with everything else, test modules
+      # included (`--all-targets`), so a broken or duplicated `mod tests`
+      # block fails CI instead of slipping through.
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
