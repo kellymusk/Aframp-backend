@@ -18,5 +18,63 @@ jobs:
         with:
           node-version: 22
 
-      - name: Lint OpenAPI contract
-        run: npx @redocly/cli@1.34.3 lint openapi.yaml
+      - name: Install js-yaml
+        run: npm install --no-save js-yaml
+
+      - name: Lint OpenAPI contract (semantic + structural)
+        # Uses .redocly.yaml for rule configuration.
+        # Catches: undefined $ref, missing required fields, schema violations.
+        run: npx @redocly/cli@1.34.3 lint openapi.yaml --config .redocly.yaml
+
+      - name: Validate response schema coverage
+        # Confirms every 2xx response (except 204) declares a schema and
+        # every error response (4xx/5xx) references the shared ApiError component.
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const yaml = require('js-yaml');
+
+          const spec = yaml.load(fs.readFileSync('openapi.yaml', 'utf8'));
+          const paths = spec.paths || {};
+          const errors = [];
+
+          for (const [path, methods] of Object.entries(paths)) {
+            for (const [method, op] of Object.entries(methods)) {
+              if (!['get','post','put','patch','delete'].includes(method)) continue;
+              const responses = op.responses || {};
+              for (const [code, resp] of Object.entries(responses)) {
+                const status = parseInt(code, 10);
+                if (isNaN(status)) continue;
+
+                // Every 2xx response except 204 must define a response schema.
+                if (status >= 200 && status < 300 && status !== 204) {
+                  const hasSchema =
+                    (resp.content && Object.values(resp.content).some(c => c.schema)) ||
+                    (resp['$ref'] && resp['$ref'].startsWith('#/components/responses/'));
+                  if (!hasSchema) {
+                    errors.push(`${method.toUpperCase()} ${path} → ${code}: 2xx response has no schema`);
+                  }
+                }
+
+                // Every 4xx/5xx response must reference the shared ApiError schema.
+                if (status >= 400) {
+                  const usesApiError =
+                    (resp['$ref'] && resp['$ref'].startsWith('#/components/responses/')) ||
+                    (resp.content && Object.values(resp.content).some(
+                      c => c.schema && c.schema['$ref'] &&
+                           c.schema['$ref'].includes('ApiError')
+                    ));
+                  if (!usesApiError) {
+                    errors.push(`${method.toUpperCase()} ${path} → ${code}: error response must use ApiError schema`);
+                  }
+                }
+              }
+            }
+          }
+
+          if (errors.length > 0) {
+            console.error('OpenAPI schema coverage failures:\n' + errors.join('\n'));
+            process.exit(1);
+          }
+          console.log('All response schemas look good.');
+          EOF
