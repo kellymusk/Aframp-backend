@@ -288,6 +288,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/merchants/me",
             axum::routing::get(api::merchants::get).patch(api::merchants::update),
         )
+        .route("/me/merchant", axum::routing::get(api::merchants::get_me_merchant))
         .route(
             "/merchants/me/email/confirm",
             axum::routing::post(api::merchants::confirm_email),

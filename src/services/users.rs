@@ -64,6 +64,8 @@ pub async fn create_verified_in_tx(
     name: &str,
     phone_number: &str,
 ) -> Result<(User, Merchant), sqlx::Error> {
+    // OTP verification is completed before this function is called. Keep the
+    // invariant explicit: every signup-created account is phone verified.
     let user = sqlx::query_as::<_, User>(&format!(
         "INSERT INTO users (email, password_hash, name, phone_number, phone_verified)
              VALUES ($1, $2, $3, $4, true)

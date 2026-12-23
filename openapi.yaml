@@ -329,6 +329,21 @@ paths:
               description: aframp_session with Max-Age=0
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /me/merchant:
+    get:
+      tags: [Auth]
+      summary: Current merchant profile
+      description: Returns merchant fields for the authenticated user's merchant.
+      responses:
+        '200':
+          description: Merchant profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MerchantView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /me/sessions:
     get:
       tags: [Auth]
@@ -690,7 +705,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [data, next_cursor]
+                required: [data, next_cursor, has_more, total_count]
                 properties:
                   data:
                     type: array
@@ -699,6 +714,8 @@ paths:
                     type: string
                     nullable: true
                     description: Pass as `cursor` to fetch the next page; null on the last page.
+                  has_more: { type: boolean }
+                  total_count: { type: integer, format: int64, nullable: true }
         '304':
           description: Not Modified — client's cached copy is still current
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2186,6 +2203,14 @@ components:
         name: { type: string }
         email: { type: string, nullable: true }
         pending_email: { type: string, nullable: true }
+    MerchantView:
+      type: object
+      required: [id, name, suspended_at, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        suspended_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
     ApiError:
       type: object
       required: [error, code]

@@ -298,6 +298,22 @@ Details: [docs/horizon-rate-limits.md](docs/horizon-rate-limits.md).
 
 Replace `$HOST` with the Worker URL (or `https://pay.example.com/api` behind Caddy).
 
+### Wallet encryption-key rotation
+
+Follow [ADR-005](docs/adr/ADR-005-wallet-key-rotation.md) whenever the wallet
+encryption key must be rotated. Generate a new 32-byte hex key, keep the
+current key in `WALLET_ENCRYPTION_KEY`, set the new value in
+`WALLET_ENCRYPTION_KEY_NEW`, and run the one-shot binary against the production
+database:
+
+```bash
+WALLET_ENCRYPTION_KEY_NEW="$(openssl rand -hex 32)" cargo run --release -- --rotate-key
+```
+
+Confirm the wallet-row count and health checks before deploying the new value
+as `WALLET_ENCRYPTION_KEY`. Keep the old key available for rollback until the
+new deployment has passed verification, then revoke it from the secret store.
+
 1. **Liveness** — `curl -i $HOST/health` → `200` with
    `{"status":"ok","version":"<expected version>"}`.
 2. **Startup config** — `npx wrangler tail` (or your process logs) shows no

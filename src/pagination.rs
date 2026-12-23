@@ -49,12 +49,16 @@ impl Cursor {
     }
 }
 
-/// Wraps a page of results with the cursor to request the next page.
-/// `next_cursor` is `None` once the caller has reached the end of the set.
+/// Wraps a page of results with cursor and pagination metadata.
+/// `total_count` is optional because some list queries deliberately avoid a
+/// second COUNT(*) scan; endpoints that can provide it should use
+/// [`Page::with_total_count`].
 #[derive(serde::Serialize)]
 pub struct Page<T> {
     pub data: Vec<T>,
     pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub total_count: Option<i64>,
 }
 
 impl<T> Page<T> {
@@ -65,7 +69,18 @@ impl<T> Page<T> {
         } else {
             None
         };
-        Page { data, next_cursor }
+        Page {
+            data,
+            has_more: next_cursor.is_some(),
+            next_cursor,
+            total_count: None,
+        }
+    }
+
+    /// Attach a count computed with the same filters as the data query.
+    pub fn with_total_count(mut self, total_count: i64) -> Page<T> {
+        self.total_count = Some(total_count);
+        self
     }
 }
 
