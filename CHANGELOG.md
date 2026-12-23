@@ -11,6 +11,13 @@ headings.
 > **Maintainer note:** Every PR that touches the public API contract
 > (`src/api/`, `src/models/`, `API.md`, `openapi.yaml`) must add an entry to
 > the relevant `[Unreleased]` section before merging.
+>
+> **Writing an entry:** pick one of `Added`, `Changed`, `Deprecated`,
+> `Removed`, `Fixed` or `Security`, and follow
+> [`docs/CHANGELOG_TEMPLATE.md`](docs/CHANGELOG_TEMPLATE.md). Check it with
+> `python3 scripts/check_changelog.py`. The sections below `[Unreleased]`
+> predate this format and are kept as written; the check only covers
+> `[Unreleased]` and versioned releases.
 
 ---
 
@@ -20,17 +27,19 @@ headings.
 - `scripts/check_column_constants.py`: checks the SQL column-list constants
   against a migrated database and their row structs, with a proposal for typed
   lists and a CI job (`docs/proposals/1678-typed-column-lists.md`).
+- Changelog format guide (`docs/CHANGELOG_TEMPLATE.md`) and a format check,
+  `scripts/check_changelog.py` (#1616).
+- ADR-005 documenting the account-deletion flow, including removal of the
+  account's API keys (#1617).
+- `GET /me` is documented in `openapi.yaml` with an `ETag` response header,
+  `If-None-Match` and `304 Not Modified`; the server-side change is described
+  in `docs/proposals/1615-me-etag.md` and is not live yet (#1615).
 - `GET /analytics/payments/summary`: confirmed payment count plus per-asset
   volume, count and per-day breakdown for a `from`/`to` window (#1593).
 - `payment_type` (`deposit` | `sweep`) on `GET /transactions` rows and as the
   last CSV export column, backed by migration `0040_payment_type.sql` (#1591).
 - `threshold` query parameter on `GET /admin/webhooks/health`, which is now
   routed (#1590).
-- Email verification for new accounts, with expiring verification tokens and
-  authenticated email changes held pending until the new address is verified.
-- Role-based admin access (`super_admin`, `support`, and `finance`).
-- Deposit anomaly flagging: unusually large deposits are still credited but
-  marked for admin review.
 - Webhook event type storage for provider delivery callbacks, including Termii
   event names in the webhook audit trail.
 - Prometheus proposal for deposit-worker poll-duration and processed-deposit
@@ -84,6 +93,24 @@ headings.
 - Deposit correlation: the worker now matches incoming payments to payment
   requests via Stellar transaction memo (Horizon queried with
   `join=transactions`) instead of amount alone.
+- `GET /payment-requests` now returns a weak `ETag` computed from a cheap
+  per-merchant aggregate before the page query runs, so a matching
+  `If-None-Match` returns `304` without loading rows (#1605).
+- `GET /admin` (dashboard shell) is sent with `Cache-Control: no-store` and an
+  `ETag` derived from the page, so proxies never serve a stale inline
+  script (#1603).
+- Startup config validation lists every missing required variable at once, and
+  `STELLAR_POLL_CONCURRENCY` / `STELLAR_MIN_CONFIRMATIONS` now reject bad values
+  instead of quietly using the default (#1604).
+
+### Security
+- Email verification for new accounts, with expiring verification tokens;
+  authenticated email changes are held pending until the new address is
+  verified.
+- Role-based admin access (`super_admin`, `support`, and `finance`) so admin
+  accounts get only the access their role needs.
+- Deposit anomaly flagging: unusually large deposits are still credited but
+  marked for admin review.
 
 ---
 

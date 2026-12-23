@@ -55,16 +55,14 @@ pub async fn apply_delta(db: &PgPool, delta: &UpdateBalance) -> Result<(), sqlx:
     tx.commit().await
 }
 
-/// Credits a confirmed deposit directly to the merchant's available balance in a
-/// single UPSERT, avoiding the two `apply_delta` round-trips (pending credit then
-/// pending -> available move) that were previously issued per deposit.
+/// Credits an already confirmed deposit directly to the merchant's `available`
+/// balance in a single UPSERT. `pending` is never touched.
 ///
-/// TODO(#1063): once the confirmation depth feature lands, deposits will be
-/// credited to `pending` on first observation and only moved to `available`
-/// after the required confirmations. At that point this helper should be split
-/// back into two `apply_delta` calls (pending_delta = amount, then
-/// pending_delta = -amount / available_delta = amount) so the intermediate
-/// pending state is observable.
+/// This is intentional, not a stopgap for confirmation depth. Deposits that
+/// still have to wait for `STELLAR_MIN_CONFIRMATIONS` don't go through here:
+/// they are held in `pending` and moved to `available` by
+/// `services::payments::promote_confirmed`. Don't call this for a deposit that
+/// was already credited to `pending`, or it will be counted twice.
 ///
 /// Also stamps `last_deposit_at = now()` (#1596) so `GET /balance` can report
 /// when the merchant last received a deposit for this asset.
@@ -136,6 +134,50 @@ mod tests {
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].available, 1_500);
         assert_eq!(balances[0].pending, 0);
+    }
+
+    /// #1682: a confirmed deposit goes to `available` only; funds from other
+    /// deposits still awaiting confirmations stay in `pending`.
+    #[sqlx::test]
+    async fn credit_confirmed_deposit_leaves_pending_untouched(db: PgPool) {
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, name) VALUES ('pending@example.com', 'x', 'Pending Test')
+             RETURNING id",
+        )
+        .fetch_one(&db)
+        .await
+        .expect("user inserted");
+        let merchant_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO merchants (user_id, name) VALUES ($1, 'Pending Test') RETURNING id",
+        )
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .expect("merchant inserted");
+
+        // Another deposit is still waiting for confirmations.
+        apply_delta(
+            &db,
+            &UpdateBalance {
+                merchant_id,
+                asset: "XLM".into(),
+                available_delta: 0,
+                pending_delta: 700,
+            },
+        )
+        .await
+        .expect("pending credit should succeed");
+
+        credit_confirmed_deposit(&db, merchant_id, "XLM", 1_000)
+            .await
+            .expect("deposit credit should succeed");
+
+        let balances = get_balances(&db, merchant_id)
+            .await
+            .expect("balances should be readable");
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].available, 1_000);
+        assert_eq!(balances[0].pending, 700);
     }
 
     /// #1596: confirming a deposit stamps `last_deposit_at`, and a later

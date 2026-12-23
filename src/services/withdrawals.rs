@@ -45,8 +45,12 @@ const PAYSTACK_FEE_STROOPS: i64 = PAYSTACK_FLAT_FEE_KOBO * STROOPS_PER_KOBO;
 pub enum WithdrawalError {
     #[error("insufficient available balance")]
     InsufficientBalance,
-    #[error("withdrawals are only supported for the cNGN asset")]
+    #[error("withdrawals are only supported for the cNGN or XLM assets")]
     UnsupportedAsset,
+    #[error("destination_address is required for XLM withdrawals")]
+    InvalidDestinationAddress,
+    #[error("bank_code and account_number are required for cNGN withdrawals")]
+    MissingBankDetails,
     #[error("amount_stroops must be a whole number of kobo (a multiple of {STROOPS_PER_KOBO})")]
     InvalidAmountPrecision,
     #[error("bank account could not be verified: {0}")]
@@ -175,6 +179,7 @@ pub async fn create_withdrawal(
     withdrawal: NewWithdrawal,
     daily_limit_stroops: Option<i64>,
 ) -> Result<Withdrawal, WithdrawalError> {
+    if withdrawal.asset != "cNGN" && withdrawal.asset != "XLM" {
     create_withdrawal_idempotent(db, provider, withdrawal, None, daily_limit_stroops).await
 }
 
@@ -201,10 +206,6 @@ pub async fn create_withdrawal_idempotent(
     if withdrawal.asset != "cNGN" {
         return Err(WithdrawalError::UnsupportedAsset);
     }
-    if withdrawal.amount_stroops % STROOPS_PER_KOBO != 0 {
-        return Err(WithdrawalError::InvalidAmountPrecision);
-    }
-    let amount_kobo = withdrawal.amount_stroops / STROOPS_PER_KOBO;
 
     // Hard requirement: resolve the account *before* debiting the balance or
     // creating the withdrawal row. A failed resolution aborts here, so no
@@ -212,6 +213,31 @@ pub async fn create_withdrawal_idempotent(
     verify_bank_account(provider, &withdrawal.bank_code, &withdrawal.account_number).await?;
 
     let mut tx = db.begin().await?;
+    let amount_for_provider = match withdrawal.asset.as_str() {
+        "cNGN" => {
+            if withdrawal.amount_stroops % STROOPS_PER_KOBO != 0 {
+                return Err(WithdrawalError::InvalidAmountPrecision);
+            }
+            let bank_code = withdrawal.bank_code.as_deref().unwrap_or("").trim().to_string();
+            let account_number = withdrawal.account_number.as_deref().unwrap_or("").trim().to_string();
+            if bank_code.is_empty() || account_number.is_empty() {
+                return Err(WithdrawalError::MissingBankDetails);
+            }
+            let amount_kobo = withdrawal.amount_stroops / STROOPS_PER_KOBO;
+            (Some(bank_code), Some(account_number), None, amount_kobo.to_string())
+        }
+        "XLM" => {
+            let destination = withdrawal
+                .destination_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(WithdrawalError::InvalidDestinationAddress)?
+                .to_string();
+            (None, None, Some(destination), withdrawal.amount_stroops.to_string())
+        }
+        _ => unreachable!(),
+    };
 
     let updated = sqlx::query(
         "UPDATE balances
@@ -258,6 +284,48 @@ pub async fn create_withdrawal_idempotent(
 
     let w = sqlx::query_as::<_, Withdrawal>(&format!(
         "INSERT INTO withdrawals (
+             merchant_id, amount_stroops, asset, status, bank_code, account_number, destination_address
+         )
+         VALUES ($1, $2, $3, 'pending', $4, $5, $6)
+         RETURNING id, merchant_id, amount_stroops, asset, status, provider,
+                   provider_reference, bank_code, account_number, destination_address,
+                   failure_reason, created_at, updated_at",
+    )
+    .bind(withdrawal.merchant_id)
+    .bind(withdrawal.amount_stroops)
+    .bind(&withdrawal.asset)
+    .bind(amount_for_provider.0)
+    .bind(amount_for_provider.1)
+    .bind(amount_for_provider.2)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let payout = match withdrawal.asset.as_str() {
+        "cNGN" => {
+            provider
+                .create_payout(&PayoutRequest {
+                    bank_code: amount_for_provider.0.clone(),
+                    account_number: amount_for_provider.1.clone(),
+                    destination_address: None,
+                    amount: amount_for_provider.3.clone(),
+                    reference: w.id.to_string(),
+                })
+                .await
+        }
+        "XLM" => {
+            provider
+                .create_stellar_payout(&PayoutRequest {
+                    bank_code: None,
+                    account_number: None,
+                    destination_address: amount_for_provider.2.clone(),
+                    amount: amount_for_provider.3.clone(),
+                    reference: w.id.to_string(),
+                })
+                .await
+        }
+        _ => unreachable!(),
              merchant_id, amount_stroops, asset, status, bank_code, account_number,
              idempotency_key
          )
@@ -317,6 +385,34 @@ pub async fn create_withdrawal_idempotent(
 
     match payout {
         Ok(result) => {
+            sqlx::query_as::<_, Withdrawal>(
+                "UPDATE withdrawals
+                    SET provider = $2, provider_reference = $3, status = $4, updated_at = now()
+                  WHERE id = $1
+                  RETURNING id, merchant_id, amount_stroops, asset, status, provider,
+                            provider_reference, bank_code, account_number, destination_address,
+                            failure_reason, created_at, updated_at",
+            )
+            .bind(w.id)
+            .bind(&result.provider)
+            .bind(&result.provider_reference)
+            .bind(&result.status)
+            .fetch_one(db)
+            .await
+            .map_err(WithdrawalError::Database)
+        }
+        Err(err) => {
+            let mut refund_tx = db.begin().await?;
+            sqlx::query(
+                "UPDATE balances
+                    SET available = available + $2, updated_at = now()
+                  WHERE merchant_id = $1 AND asset = $3",
+            )
+            .bind(withdrawal.merchant_id)
+            .bind(withdrawal.amount_stroops)
+            .bind(&withdrawal.asset)
+            .execute(&mut *refund_tx)
+            .await?;
             // The transfer has already gone out, so a failed write here must not
             // be swallowed: retry transient DB errors, and if they persist, log
             // enough for an operator to reconcile the row by hand.
@@ -676,6 +772,10 @@ pub async fn withdrawals_by_merchant(
     merchant_id: Uuid,
     limit: i64,
 ) -> Result<Vec<Withdrawal>, sqlx::Error> {
+    sqlx::query_as::<_, Withdrawal>(
+        "SELECT id, merchant_id, amount_stroops, asset, status, provider,
+                provider_reference, bank_code, account_number, destination_address,
+                failure_reason, created_at, updated_at
     sqlx::query_as::<_, Withdrawal>(&format!(
         "SELECT {WITHDRAWAL_COLUMNS}
            FROM withdrawals
