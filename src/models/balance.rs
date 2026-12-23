@@ -26,17 +26,12 @@ pub struct UpdateBalance {
 }
 
 impl UpdateBalance {
-    /// Build the single UPSERT used to apply a confirmed deposit directly to
-    /// the merchant's balance.
+    /// Delta for an already confirmed deposit: credits `available` by `amount`
+    /// and leaves `pending` alone.
     ///
-    /// A confirmed deposit credits `available` by `amount` in one statement,
-    /// replacing the previous two `apply_delta` round-trips (pending credit,
-    /// then pending -> available move).
-    ///
-    /// TODO(confirmation-depth): once confirmation depth is implemented, the
-    /// pending credit and the pending -> available move must be separated again
-    /// (credit `pending` on broadcast, then move to `available` on finality)
-    /// instead of applying the net delta in a single UPSERT.
+    /// Deposits still waiting for `STELLAR_MIN_CONFIRMATIONS` are held in
+    /// `pending` and moved to `available` by
+    /// `services::payments::promote_confirmed` instead.
     pub fn confirmed_deposit(merchant_id: Uuid, asset: impl Into<String>, amount: i64) -> Self {
         Self {
             merchant_id,
