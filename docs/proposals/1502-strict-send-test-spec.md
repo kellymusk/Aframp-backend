@@ -6,7 +6,7 @@ This document is the test specification for issue **#1502**, an enhancement to t
 
 It reviews `docs/proposals/1110-strict-send-amount-received.md` and defines the concrete test cases to be added in `tests/deposit_flow.rs`.
 
-> **Note:** The source changes described here (in `src/blockchain/worker.rs` → `process_deposit()`) must be made by a maintainer. This document and the accompanying tests only specify and verify the expected behavior.
+> **Status:** Implemented. `src/blockchain/stellar.rs` records Horizon's `amount_received` for strict-send deposits, falling back to `amount` for older responses. Unit coverage verifies the sent/received distinction and fallback behavior.
 
 ## Background
 

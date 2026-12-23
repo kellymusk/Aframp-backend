@@ -1916,3 +1916,91 @@ async fn reconciliation_refunds_a_failed_processing_withdrawal() {
         "balance must be refunded back to 5_000_000"
     );
 }
+
+/// #1614 — the provider accepts the call but synchronously reports
+/// `status: "failed"` (see `create_withdrawal_idempotent`). The balance must be
+/// refunded in full, the row must be `failed` with a descriptive
+/// `failure_reason`, and the merchant must see — and be able to spend — the
+/// original balance afterwards.
+#[tokio::test]
+async fn withdrawal_synchronous_failed_status_refunds_in_full_and_funds_stay_spendable() {
+    let mut state = state().await;
+    state.payment_provider = Arc::new(RejectedTransferProvider);
+    let app = aframp::router(state.clone());
+    let (token, merchant_id) = ensure_merchant(&app, "payout_sync_failed").await;
+    common::seed_balance(&state.db, &merchant_id, "cNGN", 5_000_000).await;
+
+    let (status, json) = send(
+        app.clone(),
+        "POST",
+        "/withdraw",
+        Some(&token),
+        Some(json!({
+            "amount_stroops": 2_000_000,
+            "asset": "cNGN",
+            "bank_code": "058",
+            "account_number": "0123456789"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert_eq!(json["code"], "PAYOUT_FAILED", "{json}");
+
+    // The withdrawal row is marked failed, with the reason naming the provider
+    // and the transfer reference it rejected.
+    let rows = sqlx::query_as::<_, aframp::models::Withdrawal>(
+        "SELECT * FROM withdrawals WHERE merchant_id = $1::uuid",
+    )
+    .bind(&merchant_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "the failed attempt must leave exactly one audit row");
+    let row = &rows[0];
+    assert_eq!(row.status.as_str(), "failed");
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some(format!("mock rejected the transfer (reference TRF_rejected_{})", row.id).as_str())
+    );
+    assert_eq!(
+        json["error"].as_str(),
+        row.failure_reason.as_deref(),
+        "the 502 body must carry the same reason that was recorded"
+    );
+
+    // The merchant-facing balance is fully restored, with nothing left pending.
+    let (status, balances) = send(app.clone(), "GET", "/balance", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{balances}");
+    let cngn = balances
+        .as_array()
+        .expect("GET /balance returns a JSON array")
+        .iter()
+        .find(|b| b["asset"] == "cNGN")
+        .unwrap_or_else(|| panic!("no cNGN balance row: {balances}"));
+    assert_eq!(cngn["available"], 5_000_000, "{balances}");
+    assert_eq!(cngn["pending"], 0, "{balances}");
+
+    // Refunded funds are genuinely spendable: the whole original balance can
+    // be withdrawn once the provider behaves.
+    state.payment_provider = Arc::new(MockProvider);
+    let app = aframp::router(state.clone());
+    let (status, json) = send(
+        app.clone(),
+        "POST",
+        "/withdraw",
+        Some(&token),
+        Some(json!({
+            "amount_stroops": 5_000_000,
+            "asset": "cNGN",
+            "bank_code": "058",
+            "account_number": "0123456789"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "withdrawing the refunded balance failed: {json}");
+    assert_eq!(
+        common::available_balance(&state.db, &merchant_id, "cNGN").await,
+        0,
+        "the full refunded balance should have been debited by the second withdrawal"
+    );
+}
