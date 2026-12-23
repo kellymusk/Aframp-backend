@@ -237,6 +237,9 @@ fall back to their defaults without a warning.
 | `TERMII_WEBHOOK_SECRET` | recommended | Signs `/webhooks/termii`; falls back to `TERMII_API_KEY` with a startup warning. Secret. |
 | `APP_BIND_ADDR` | no (`127.0.0.1:3000`) | `0.0.0.0:3000` inside a container; loopback behind Caddy. |
 | `STELLAR_HORIZON_URL` | no (testnet) | `https://horizon.stellar.org` for mainnet. |
+| `STELLAR_POLL_INTERVAL_SECS` | no (`60`) | Deposit polling cadence. Raise it if you exceed [Horizon's hourly quota](#horizon-rate-limits). |
+| `STELLAR_POLL_CONCURRENCY` | no (`50`) | Parallel Horizon requests per poll cycle. Use `10` for public Horizon, `25` for testnet. See [Horizon rate limits](#horizon-rate-limits). |
+| `STELLAR_MIN_CONFIRMATIONS` | no (`1`) | Ledgers to wait before pending → available. |
 | `STELLAR_POLL_INTERVAL_SECS` | no (`60`) | Deposit polling cadence. |
 | `STELLAR_POLL_CONCURRENCY` | no (`50`) | Max concurrent Horizon requests per poll cycle; must be > 0. See README tuning notes. |
 | `STELLAR_MIN_CONFIRMATIONS` | no (`1`) | Ledgers to wait before pending → available; must be ≥ 1. |
@@ -246,6 +249,28 @@ fall back to their defaults without a warning.
 | `DATABASE_MAX_CONNECTIONS` / `DATABASE_MIN_CONNECTIONS` / `DATABASE_ACQUIRE_TIMEOUT_SECS` | no (`10` / `2` / `30`) | Size to your Postgres tier's connection limit. |
 | `LOG_FORMAT` | no (`text`) | `json` for log aggregators. |
 | `APP_ENV` | no (`development`) | Set to `production` to enable HSTS (`Strict-Transport-Security: max-age=31536000; includeSubDomains`) on all responses. Suppressed otherwise. |
+
+### Horizon rate limits
+
+Horizon limits requests per client IP: 3,600 per hour by default, though
+operators can change it. The deposit worker sends one request per wallet per
+poll cycle, so at the default 60-second interval roughly **60 wallets** use up
+that quota.
+
+On a `429` the worker pauses all Horizon requests for the `Retry-After` period
+and then resumes. Deposits are delayed, not lost. If the logs repeatedly show
+`Horizon rate limit hit (429)`:
+
+1. Lower `STELLAR_POLL_CONCURRENCY` (`10` for public Horizon) to smooth bursts.
+2. If hourly volume is the problem, raise `STELLAR_POLL_INTERVAL_SECS` or point
+   `STELLAR_HORIZON_URL` at a node with a higher limit. Lower concurrency
+   doesn't reduce the number of requests per cycle.
+
+> **Cloudflare:** `cloudflare/worker.ts` doesn't currently forward
+> `STELLAR_POLL_CONCURRENCY` to the container, so setting it there has no effect
+> until it is added to `AframpContainer.envVars`.
+
+Details: [docs/horizon-rate-limits.md](docs/horizon-rate-limits.md).
 
 ---
 

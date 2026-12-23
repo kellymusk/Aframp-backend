@@ -149,7 +149,8 @@ max_wallets (×10 concurrent) = 300 × 10 = 3,000 wallets per cycle
 `STELLAR_POLL_CONCURRENCY` (default `50`, read in `src/config.rs`) caps how many
 Horizon requests the deposit worker issues in parallel per poll cycle. Setting
 it higher than your Horizon node's rate limit produces `429` responses, which
-appear as deposit poll failures in the logs.
+pause polling for the `Retry-After` period and delay deposit detection. See
+[Horizon Rate Limits](horizon-rate-limits.md).
 
 | Horizon deployment | Recommended concurrency |
 |--------------------|-------------------------|
