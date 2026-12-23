@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::models::{
-    AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
+    AdminAuditLogRow, AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
     AdminWalletRow, AdminWithdrawalRow, AssetTotal, Merchant, StatusCount,
 };
 
@@ -186,6 +186,35 @@ pub async fn users(
     .bind(cursor.as_ref().map(|c| c.created_at))
     .bind(cursor.as_ref().map(|c| c.id))
     .bind(search)
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await?;
+    Ok(Page::new(rows, limit, |r| Cursor {
+        created_at: r.created_at,
+        id: r.id,
+    }))
+}
+
+/// Audit log entries, newest first, optionally only those with `action`
+/// (for example `failed_login`).
+pub async fn audit_log(
+    db: &PgPool,
+    limit: i64,
+    cursor: Option<Cursor>,
+    action: Option<&str>,
+) -> Result<Page<AdminAuditLogRow>, sqlx::Error> {
+    let action = action.map(str::trim).filter(|a| !a.is_empty());
+    let rows = sqlx::query_as::<_, AdminAuditLogRow>(
+        "SELECT id, admin_user_id, action, resource_type, resource_id, ip_address, reason, created_at
+         FROM admin_audit_log
+         WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1, $2::uuid))
+           AND ($3::text IS NULL OR action = $3)
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4",
+    )
+    .bind(cursor.as_ref().map(|c| c.created_at))
+    .bind(cursor.as_ref().map(|c| c.id))
+    .bind(action)
     .bind(limit + 1)
     .fetch_all(db)
     .await?;
