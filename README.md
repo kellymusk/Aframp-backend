@@ -63,6 +63,14 @@ This section is deliberately literal: everything marked ✅ has been exercised e
 
 See **[`PRD.md`](PRD.md)** for the full open-decisions list (payout provider choice, cNGN issuer sourcing, confirmation policy) and roadmap.
 
+## Operations
+
+- [Manual payout reconciliation runbook](docs/manual-reconciliation-runbook.md)
+  — recover a provider-successful payout whose local recording failed without
+  issuing an unsafe duplicate refund.
+- [ADR-004: commit-before-Paystack](docs/adr/ADR-004-commit-before-paystack.md)
+  — the transaction boundary and failure-mode rationale behind the runbook.
+
 ## Settlement/sweep wallet architecture
 
 `STELLAR_SYSTEM_WALLET_ADDRESS` is a required environment variable that is validated at startup, but **no code path uses it yet**. This section explains what it is for so contributors do not remove it thinking it is dead code.

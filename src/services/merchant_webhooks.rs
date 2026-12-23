@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -531,6 +531,18 @@ pub fn payment_confirmed_payload(payment: &Payment) -> serde_json::Value {
     })
 }
 
+/// Stable identity for one logical outbound event. Payment IDs are preferred
+/// so a worker retry cannot create a second delivery; the body digest keeps
+/// non-payment event types deterministic without storing sensitive payloads.
+pub fn delivery_event_id(event_type: &str, payload: &serde_json::Value) -> String {
+    if let Some(payment_id) = payload.pointer("/data/payment_id").and_then(|v| v.as_str()) {
+        return format!("{event_type}:{payment_id}");
+    }
+    let mut digest = Sha256::new();
+    digest.update(payload.to_string().as_bytes());
+    format!("{event_type}:{}", hex::encode(digest.finalize()))
+}
+
 /// Record a delivery for every webhook the merchant registered and deliver
 /// each one in the background. Returns the delivery ids.
 pub async fn dispatch(
@@ -543,17 +555,26 @@ pub async fn dispatch(
     policy: RetryPolicy,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let body = payload.to_string();
+    let event_id = delivery_event_id(event_type, payload);
     let mut ids = Vec::new();
     for webhook in all_for_merchant(db, merchant_id).await? {
-        let delivery_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO webhook_deliveries (webhook_id, event_type, payload)
-             VALUES ($1, $2, $3) RETURNING id",
+        let delivery_id: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO webhook_deliveries (webhook_id, event_type, event_id, payload)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (webhook_id, event_type, event_id)
+             WHERE event_id IS NOT NULL DO NOTHING
+             RETURNING id",
         )
         .bind(webhook.id)
         .bind(event_type)
+        .bind(&event_id)
         .bind(&body)
-        .fetch_one(db)
+        .fetch_optional(db)
         .await?;
+        let Some(delivery_id) = delivery_id else {
+            tracing::debug!(webhook_id = %webhook.id, %event_type, %event_id, "duplicate webhook delivery suppressed");
+            continue;
+        };
         ids.push(delivery_id);
 
         let (db, http, secret, event_type, body) = (

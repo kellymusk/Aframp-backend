@@ -1,3 +1,5 @@
+use axum::extract::{Path, State};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -6,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::extractor::{AuthMethod, AuthUser};
+use crate::client_ip::client_ip;
 use crate::error::{
     bad_request, bad_request_field, conflict, forbidden, internal, not_found, ApiResult, ErrorCode,
 };
@@ -30,6 +33,7 @@ pub struct CreatedApiKeyView {
     pub key_prefix: String,
     pub environment: String,
     pub created_at: DateTime<Utc>,
+    pub created_by_ip: Option<std::net::IpAddr>,
     /// The full key. Store it now — it is hashed on our side and cannot be
     /// shown again.
     pub secret: String,
@@ -38,6 +42,8 @@ pub struct CreatedApiKeyView {
 pub async fn create(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    extensions: Extensions,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> ApiResult<(StatusCode, Json<CreatedApiKeyView>)> {
     // An API key must not be able to mint another API key: otherwise a leaked
@@ -51,7 +57,12 @@ pub async fn create(
     let merchant_id = merchant_of(&auth)?;
     let environment = req.environment.unwrap_or_else(|| "test".into());
 
-    let created = api_keys::create(&state.db, merchant_id, &environment)
+    let created = api_keys::create(
+        &state.db,
+        merchant_id,
+        &environment,
+        client_ip(&headers, &extensions, state.trust_proxy_headers),
+    )
         .await
         .map_err(map_error)?;
 
@@ -62,6 +73,7 @@ pub async fn create(
             key_prefix: created.record.key_prefix,
             environment: created.record.environment,
             created_at: created.record.created_at,
+            created_by_ip: created.record.created_by_ip,
             secret: created.secret,
         }),
     ))

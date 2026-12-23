@@ -650,6 +650,7 @@ Body: `{ "environment": "test" }` — `test` or `live`, defaulting to `test`.
   "key_prefix": "sk_test_a1b2c3d4",
   "environment": "test",
   "created_at": "2026-08-31T09:12:44.019Z",
+  "created_by_ip": "198.51.100.7",
   "secret": "sk_test_a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
 }
 ```
@@ -657,10 +658,25 @@ Body: `{ "environment": "test" }` — `test` or `live`, defaulting to `test`.
 > **`secret` is shown exactly once.** Only its Argon2 hash is stored, so we cannot show it again and neither can a database dump. Store it at the moment of creation; if it is lost, revoke the key and create another.
 
 ### `GET /api-keys`
+Auth required. Active (non-revoked) keys for the merchant, newest first.
+Responses include `created_by_ip` for audit display, and return `key_prefix`,
+never the secret — the prefix is what you display in a settings UI to let two
+keys apart.
 Auth required. Active (non-revoked) keys for the merchant, newest first, paginated like the other list endpoints: `?limit=` (default 50, max 200) and `?cursor=` (the previous page's `next_cursor`). Returns `{ "data": [...], "next_cursor": "..." | null }`; an invalid cursor is `400`. Each key has `key_prefix`, never the secret — the prefix is what you display in a settings UI to let someone tell two keys apart.
 
 ### `DELETE /api-keys/{id}`
 Auth required. Stamps `revoked_at`; the key stops authenticating immediately. `404` if the id doesn't exist, belongs to another merchant, or was already revoked — the three are deliberately indistinguishable.
+
+### Outbound webhook delivery guarantee
+
+Aframp provides **at-least-once dispatch with database-backed deduplication**.
+Each logical event has an `event_id` (for `payment.confirmed`, the payment ID)
+and the unique `(webhook_id, event_type, event_id)` constraint means repeated
+worker polls create one delivery row and one delivery task. A process crash
+after the HTTP request but before the status update can still cause a retry;
+receivers must therefore remain idempotent and deduplicate using the event type
+and payment ID. Retries of one delivery use the same row and exponential
+backoff.
 
 ---
 

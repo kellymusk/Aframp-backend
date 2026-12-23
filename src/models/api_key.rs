@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -10,6 +11,7 @@ pub struct ApiKey {
     pub key_prefix: String,
     pub environment: String,
     pub created_at: DateTime<Utc>,
+    pub created_by_ip: Option<IpAddr>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
