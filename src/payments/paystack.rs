@@ -405,6 +405,23 @@ mod contract_tests {
     use wiremock::matchers::{body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn webhook_signature_rejects_tampered_body_and_missing_signature() {
+        use hmac::{Hmac, Mac};
+        let provider = PaystackProvider::new("test-secret".into());
+        let body = br#"{\"event\":\"transfer.success\"}"#;
+        let mut mac = Hmac::<sha2::Sha512>::new_from_slice(b"test-secret").unwrap();
+        mac.update(body);
+        let signature = hex::encode(mac.finalize().into_bytes());
+
+        assert!(provider.verify_webhook_signature(body, &signature));
+        assert!(!provider.verify_webhook_signature(
+            br#"{\"event\":\"transfer.failed\"}"#,
+            &signature
+        ));
+        assert!(!provider.verify_webhook_signature(body, ""));
+    }
+
     // Recorded Paystack API responses (test mode). These fixtures mirror the
     // exact JSON shape Paystack returns so a schema change breaks the build.
     const RESOLVE_RESPONSE: &str = r#"{

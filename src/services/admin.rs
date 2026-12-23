@@ -196,6 +196,18 @@ pub async fn users(
     }))
 }
 
+/// Look up one user for an admin support or compliance request.
+pub async fn user(db: &PgPool, id: Uuid) -> Result<Option<AdminUserRow>, sqlx::Error> {
+    sqlx::query_as::<_, AdminUserRow>(
+        "SELECT u.id, u.email, u.name, u.is_admin, u.created_at,
+                m.id AS merchant_id, m.name AS merchant_name
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
 /// Audit log entries, newest first, optionally only those with `action`
 /// (for example `failed_login`).
 pub async fn audit_log(

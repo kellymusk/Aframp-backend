@@ -1447,6 +1447,10 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /admin/users/{id}:
+    get:
+      tags: [Admin]
+      summary: Look up one user
   /admin/audit-log:
     get:
       tags: [Admin]
@@ -1462,6 +1466,20 @@ paths:
         - adminBearerAuth: []
         - adminCookieAuth: []
       parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      x-admin-roles: [super_admin, support]
+      responses:
+        '200':
+          description: User
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUserRow' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         - $ref: '#/components/parameters/AdminLimit'
         - $ref: '#/components/parameters/Cursor'
         - name: action

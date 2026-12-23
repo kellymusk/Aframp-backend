@@ -77,8 +77,10 @@ struct CacheEntry {
 }
 
 /// Process-local cache of resolved account names, keyed by `(bank_code,
-/// account_number)`. Avoids hammering the provider's resolve endpoint for the
-/// same account across repeated withdrawal attempts.
+/// account_number)`. This is a performance optimization for repeated attempts
+/// handled by this process; it is not shared across workers or restarts. Avoids
+/// hammering the provider's resolve endpoint for the same account across
+/// repeated withdrawal attempts.
 static VERIFIED_ACCOUNTS: Mutex<Option<HashMap<(String, String), CacheEntry>>> = Mutex::new(None);
 
 fn cache_key(bank_code: &str, account_number: &str) -> (String, String) {
@@ -86,16 +88,49 @@ fn cache_key(bank_code: &str, account_number: &str) -> (String, String) {
 }
 
 fn cache_lookup(bank_code: &str, account_number: &str) -> Option<String> {
+    cache_lookup_at(bank_code, account_number, Instant::now())
+}
+
+fn cache_lookup_at(bank_code: &str, account_number: &str, now: Instant) -> Option<String> {
     let mut guard = VERIFIED_ACCOUNTS.lock().ok()?;
     let map = guard.as_mut()?;
     let key = cache_key(bank_code, account_number);
     match map.get(&key) {
-        Some(entry) if entry.expires_at > Instant::now() => Some(entry.account_name.clone()),
+        Some(entry) if entry.expires_at > now => Some(entry.account_name.clone()),
         Some(_) => {
             map.remove(&key);
             None
         }
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_cache_evicts_entries_at_ttl() {
+        let key = ("test-bank".to_string(), "test-account".to_string());
+        let now = Instant::now();
+        *VERIFIED_ACCOUNTS.lock().unwrap() = Some(HashMap::from([(
+            key,
+            CacheEntry {
+                account_name: "Test Holder".into(),
+                expires_at: now + VERIFICATION_TTL,
+            },
+        )]));
+
+        assert_eq!(cache_lookup_at("test-bank", "test-account", now), Some("Test Holder".into()));
+        assert_eq!(
+            cache_lookup_at(
+                "test-bank",
+                "test-account",
+                now + VERIFICATION_TTL + Duration::from_nanos(1)
+            ),
+            None
+        );
+        *VERIFIED_ACCOUNTS.lock().unwrap() = None;
     }
 }
 

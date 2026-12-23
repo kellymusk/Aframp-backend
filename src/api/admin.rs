@@ -96,6 +96,20 @@ pub async fn users(
     Ok(Json(page))
 }
 
+/// `GET /admin/users/{id}` — return one user for an admin support lookup.
+pub async fn user(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminUserRow>> {
+    admin.require_pii()?;
+    let row = admin::user(&state.db, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found(ErrorCode::UserNotFound, "user not found"))?;
+    Ok(Json(row))
+}
+
 pub async fn merchants(
     State(state): State<AppState>,
     admin: AdminUser,
