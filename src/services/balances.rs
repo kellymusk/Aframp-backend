@@ -24,6 +24,21 @@ pub async fn get_balances(db: &PgPool, merchant_id: Uuid) -> Result<Vec<Balance>
 /// `check_available_non_negative` constraint (migration 0021) rejects any write that would
 /// take `available` below zero.
 pub async fn apply_delta(db: &PgPool, delta: &UpdateBalance) -> Result<(), sqlx::Error> {
+    // `apply_delta` is intentionally a credit/move primitive, not a general
+    // balance mutation. Rejecting invalid signs here prevents a caller from
+    // turning a deposit credit into a silent debit.
+    let valid_delta = (delta.available_delta > 0 && delta.pending_delta == 0)
+        || (delta.available_delta == 0 && delta.pending_delta > 0)
+        || (delta.available_delta > 0
+            && delta.pending_delta < 0
+            && delta.pending_delta.checked_neg() == Some(delta.available_delta));
+    if !valid_delta {
+        return Err(sqlx::Error::Protocol(
+            "apply_delta requires a positive credit or an equal pending-to-available move"
+                .to_owned(),
+        ));
+    }
+
     // Not a single INSERT .. ON CONFLICT DO UPDATE: Postgres checks the
     // proposed INSERT row against the non-negative CHECK constraints before
     // resolving the conflict, so a negative delta (e.g. pending -> available)

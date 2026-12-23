@@ -198,3 +198,9 @@ destination account. Raw account numbers are therefore treated as sensitive data
   the same masking before the value leaves the process.
 - **Tests:** a test asserts that merchant-facing withdrawal endpoints never return a full
   account number, so any regression that surfaces the raw value fails CI.
+# HSTS
+
+Production responses include `Strict-Transport-Security: max-age=63072000; includeSubDomains`.
+The application emits this header only when `APP_ENV=production`; development and
+plain-HTTP environments do not opt browsers into HSTS.
+

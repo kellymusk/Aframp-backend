@@ -30,12 +30,13 @@ pub struct Payment {
     /// internal transfer to the settlement wallet written by
     /// `services::payments::record_sweep`.
     pub payment_type: String,
+    /// The payment request fulfilled by this deposit, when applicable.
+    pub payment_request_id: Option<Uuid>,
 }
 
 impl Payment {
     /// Header row for the CSV export of transaction history.
-    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at,payment_type";
-    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at,confirmed_at";
+    pub const CSV_HEADER: &'static str = "id,merchant_id,wallet_id,wallet_address,tx_hash,amount_stroops,asset,network,status,confirmations,created_at,updated_at,payment_type,confirmed_at,payment_request_id";
 
     /// Render this payment as a single CSV record (no trailing newline).
     ///
@@ -58,6 +59,9 @@ impl Payment {
             csv_escape(&self.payment_type),
             self.confirmed_at
                 .map(|ts| ts.to_rfc3339())
+                .unwrap_or_default(),
+            self.payment_request_id
+                .map(|id| id.to_string())
                 .unwrap_or_default(),
         ];
         fields.join(",")
