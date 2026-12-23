@@ -1168,6 +1168,14 @@ Search combines with pagination: keep sending the same `q` alongside each `curso
 
 Errors: `400 INVALID_PARAMETERS` for a malformed `q` or `cursor`; `403 FORBIDDEN` for a non-admin caller.
 
+### `GET /admin/payments/{id}`
+
+Admin only, with financials access (`super_admin` or `finance`). Reads one payment by its UUID, so a specific deposit can be looked up without paging through `GET /admin/transactions`.
+
+`200` → the same object as a `GET /admin/transactions` row: `id`, `merchant_id`, `merchant_name`, `wallet_address`, `tx_hash`, `amount_stroops`, `asset`, `network`, `status`, `confirmations`, `created_at`, `updated_at`, `flagged`.
+
+Errors: `400` if `id` is not a valid UUID; `403 FORBIDDEN` for a non-admin caller or an admin without financials access; `404 PAYMENT_NOT_FOUND` if no payment has this id.
+
 ### `GET /admin/webhooks/health`
 
 Admin only (admin bearer token or admin session cookie; roles `super_admin` and `support`). Lists merchants whose webhook endpoint looks unreachable, so the operator can alert them before they silently miss `payment.confirmed` notifications.

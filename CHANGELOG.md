@@ -24,6 +24,8 @@ headings.
 ## [Unreleased]
 
 ### Added
+- `GET /admin/payments/{id}`: read a single payment, including its `flagged`
+  status, without paging through `/admin/transactions` (#1674).
 - `scripts/check_column_constants.py`: checks the SQL column-list constants
   against a migrated database and their row structs, with a proposal for typed
   lists and a CI job (`docs/proposals/1678-typed-column-lists.md`).

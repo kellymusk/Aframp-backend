@@ -372,6 +372,10 @@ pub fn router(state: AppState) -> axum::Router {
             axum::routing::get(api::admin::transactions),
         )
         .route(
+            "/admin/payments/{id}",
+            axum::routing::get(api::admin::payment),
+        )
+        .route(
             "/admin/withdrawals",
             axum::routing::get(api::admin::withdrawals),
         )
