@@ -90,6 +90,15 @@ headings.
 - Deposit correlation: the worker now matches incoming payments to payment
   requests via Stellar transaction memo (Horizon queried with
   `join=transactions`) instead of amount alone.
+- `GET /payment-requests` now returns a weak `ETag` computed from a cheap
+  per-merchant aggregate before the page query runs, so a matching
+  `If-None-Match` returns `304` without loading rows (#1605).
+- `GET /admin` (dashboard shell) is sent with `Cache-Control: no-store` and an
+  `ETag` derived from the page, so proxies never serve a stale inline
+  script (#1603).
+- Startup config validation lists every missing required variable at once, and
+  `STELLAR_POLL_CONCURRENCY` / `STELLAR_MIN_CONFIRMATIONS` now reject bad values
+  instead of quietly using the default (#1604).
 
 ### Security
 - Email verification for new accounts, with expiring verification tokens;
