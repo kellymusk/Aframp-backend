@@ -37,6 +37,8 @@ The header takes precedence when both are present.
 
 Tokens are **HS256, valid for 24 hours** either way. Claims are `sub` (user id), `merchant_id`, `iat`, `exp`, and `orig_iat` (when the session was first issued, kept across refreshes).
 
+**CSRF posture:** all mutating routes currently accept JSON only. JSON endpoints are CSRF-safe by construction because a browser cannot trigger a cross-site JSON POST from a form submission without CORS or a script context, and the server is configured with `SameSite=Lax` cookies. If a future form-encoded endpoint is introduced, add an explicit CSRF token, bind it to the session, and reject requests without the matching value. The current posture is intentionally conservative: SameSite=Lax plus JSON-only endpoints.
+
 Two things worth building for up front:
 
 - **`merchant_id` is nullable.** `AuthResponse.merchant_id` and the JWT claim are both optional. Today signup always creates a merchant so it's always present, but the type allows `null` — an account without a merchant gets `400` from every merchant-scoped endpoint, not `401`. Don't assume non-null.
@@ -872,14 +874,23 @@ All filters combine with each other and with pagination: keep sending the same `
 ---
 
 ### `POST /withdraw`
-Auth required. Debits the merchant's balance and initiates a Nigerian bank payout via Paystack.
+Auth required. Debits the merchant's balance and initiates a payout. For the fiat route, use the Paystack bank details. For an XLM route, send the target Stellar address instead.
 
 ```json
 { "amount_stroops": 500000000, "asset": "cNGN", "bank_code": "058", "account_number": "0123456789" }
 ```
 
+```json
+{ "amount_stroops": 25000000, "asset": "XLM", "destination_address": "GDDTPSD7BWERBIKVYXJY4KMBVFCUKNGJB2CS3DWBUUO3IB2CV7BZ5WSR" }
+```
+
 | Field | Required | Notes |
 |---|---|---|
+| `amount_stroops` | yes | Must be positive; for `cNGN`, it must be a whole multiple of `100000` (1 kobo) |
+| `asset` | no | Defaults to `cNGN`; accepts `cNGN` or `XLM` |
+| `bank_code` | conditional | Required for `cNGN`; not used for `XLM` |
+| `account_number` | conditional | Required for `cNGN`; not used for `XLM` |
+| `destination_address` | conditional | Required for `XLM`; a Stellar `G...` address to send to |
 | `amount_stroops` | yes | Whole multiple of `100000` (1 kobo). Must be an **integer** (`int64`) — floats/strings return `400` `{ code: "INVALID_PARAMETERS", field: "amount_stroops" }`. |
 | `asset` | no | Defaults to `cNGN`; **only cNGN is accepted** |
 | `bank_code` | yes | Paystack bank code, e.g. `058` GTBank, `999992` OPay |
@@ -899,6 +910,7 @@ Generate a fresh key per logical withdrawal (not per HTTP attempt) and reuse it 
 
 `200` → a withdrawal object with `status`, `provider`, `provider_reference`.
 
+Validation errors (`400`): `"insufficient available balance"`, `"withdrawals are only supported for the cNGN or XLM assets"`, `"amount_stroops must be a whole number of kobo"`, `"destination_address is required for XLM withdrawals"`, `"bank_code and account_number are required for cNGN withdrawals"`.
 **Optional `Idempotency-Key` header.** Send a client-generated key (a UUID is fine) to make a retried request safe: resubmitting the same key returns the original withdrawal instead of creating a second one and debiting the balance twice. Without it, pressing "Withdraw" twice due to a slow network response can create two separate withdrawals. Max 255 characters; a header present but blank is treated the same as omitting it.
 
 ```
