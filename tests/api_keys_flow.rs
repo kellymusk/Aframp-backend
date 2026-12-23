@@ -77,7 +77,7 @@ async fn api_key_lifecycle() {
     // Listed without the secret.
     let (status, list) = send(app.clone(), "GET", "/api-keys", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
-    let keys = list.as_array().unwrap();
+    let keys = list["data"].as_array().unwrap();
     assert_eq!(keys.len(), 1);
     assert!(keys[0].get("secret").is_none() && keys[0].get("secret_hash").is_none());
 
@@ -123,7 +123,7 @@ async fn api_keys_list_is_scoped_to_calling_merchant() {
 
     let (status, list_b) = send(app.clone(), "GET", "/api-keys", Some(&token_b), None).await;
     assert_eq!(status, StatusCode::OK, "{list_b}");
-    let keys_b = list_b.as_array().unwrap();
+    let keys_b = list_b["data"].as_array().unwrap();
     assert!(
         keys_b
             .iter()
@@ -154,7 +154,7 @@ async fn api_keys_list_returns_exactly_own_keys() {
 
     let (status, list) = send(app.clone(), "GET", "/api-keys", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
-    let keys = list.as_array().unwrap();
+    let keys = list["data"].as_array().unwrap();
     let mut listed_ids: Vec<String> = keys
         .iter()
         .map(|k| k["id"].as_str().unwrap().to_string())
@@ -227,4 +227,123 @@ async fn api_key_stops_working_after_account_deletion() {
         StatusCode::UNAUTHORIZED,
         "a deleted account's key must not authenticate"
     );
+}
+
+/// #1609 — `GET /api-keys` is cursor-paginated: pages don't overlap, `limit`
+/// is honoured, and `next_cursor` is null on the last page.
+#[tokio::test]
+async fn api_keys_list_is_cursor_paginated() {
+    let app = aframp::router(state().await);
+    let (token, _) = ensure_merchant(&app, "api_keys_pagination").await;
+
+    let mut created_ids = Vec::new();
+    for _ in 0..3 {
+        let (status, created) = send(
+            app.clone(),
+            "POST",
+            "/api-keys",
+            Some(&token),
+            Some(json!({ "environment": "test" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        created_ids.push(created["id"].as_str().unwrap().to_string());
+    }
+
+    let (status, first) = send(app.clone(), "GET", "/api-keys?limit=2", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["data"].as_array().unwrap().len(), 2);
+    let cursor = first["next_cursor"].as_str().expect("a next page").to_string();
+
+    let (status, second) = send(
+        app.clone(),
+        "GET",
+        &format!("/api-keys?limit=2&cursor={cursor}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["data"].as_array().unwrap().len(), 1);
+    assert!(second["next_cursor"].is_null(), "last page has no cursor");
+
+    let mut seen: Vec<String> = first["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["data"].as_array().unwrap())
+        .map(|k| k["id"].as_str().unwrap().to_string())
+        .collect();
+    seen.sort();
+    created_ids.sort();
+    assert_eq!(seen, created_ids, "the two pages must cover each key once");
+
+    let (status, _) = send(
+        app,
+        "GET",
+        "/api-keys?cursor=not-a-cursor",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// #1609 — a merchant cannot hold more than `MAX_ACTIVE_API_KEYS` active keys;
+/// revoking one makes room again.
+#[tokio::test]
+async fn api_key_creation_limit_is_enforced() {
+    let app_state = state().await;
+    let db = app_state.db.clone();
+    let app = aframp::router(app_state);
+    let (token, merchant_id) = ensure_merchant(&app, "api_keys_limit").await;
+
+    // Fill the allowance directly; creating each key over HTTP would pay an
+    // Argon2 hash apiece for no extra coverage.
+    let limit = aframp::services::api_keys::MAX_ACTIVE_API_KEYS;
+    sqlx::query(
+        "INSERT INTO api_keys (merchant_id, key_prefix, secret_hash, environment) \
+         SELECT $1::uuid, 'sk_test_' || substr(md5(random()::text || g::text), 1, 8), 'unused', 'test' \
+           FROM generate_series(1, $2::int) g",
+    )
+    .bind(&merchant_id)
+    .bind(limit as i32)
+    .execute(&db)
+    .await
+    .expect("seed keys");
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/api-keys",
+        Some(&token),
+        Some(json!({ "environment": "test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "API_KEY_LIMIT_REACHED");
+
+    // Revoking one frees a slot.
+    let (status, list) = send(app.clone(), "GET", "/api-keys?limit=1", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let key_id = list["data"][0]["id"].as_str().unwrap().to_string();
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/api-keys/{key_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "revoke failed: {status}");
+
+    let (status, body) = send(
+        app,
+        "POST",
+        "/api-keys",
+        Some(&token),
+        Some(json!({ "environment": "test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

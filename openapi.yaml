@@ -364,7 +364,9 @@ paths:
         Session-authenticated only: an API key cannot mint another API key, so
         a leaked key cannot issue itself a replacement and survive revocation.
         The `secret` in the response is shown exactly once — only its Argon2
-        hash is stored.
+        hash is stored. A merchant may hold at most 10 active (non-revoked)
+        keys; creating an 11th returns `409 API_KEY_LIMIT_REACHED` until one
+        is revoked.
       security:
         - cookieAuth: []
         - bearerAuth: []
@@ -386,21 +388,40 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ApiError' }
+        '409':
+          description: >
+            The merchant already has 10 active keys (`API_KEY_LIMIT_REACHED`).
+            Revoke one and retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
     get:
       tags: [API keys]
       summary: List active API keys
       description: >
-        Active (non-revoked) keys, newest first. Secrets are never returned —
-        `key_prefix` is the handle to display so two keys can be told apart.
+        Active (non-revoked) keys, newest first, with cursor pagination.
+        Secrets are never returned — `key_prefix` is the handle to display so
+        two keys can be told apart.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
-          description: Active keys
+          description: A page of active keys
           content:
             application/json:
               schema:
-                type: array
-                items: { $ref: '#/components/schemas/ApiKey' }
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ApiKey' }
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Pass as `cursor` to fetch the next page; null on the last page.
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
@@ -1413,6 +1434,48 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /admin/audit-log:
+    get:
+      tags: [Admin]
+      summary: Admin audit log
+      description: >
+        Lists audit rows newest first with cursor pagination: every admin
+        request, and every failed login (`action` = `failed_login`, no
+        `admin_user_id`). For a failed login `resource_id` is the targeted
+        account when the email exists, `ip_address` the client address and
+        `reason` one of `wrong_password`, `unknown_email`, `account_locked`
+        or `merchant_suspended`.
+      security:
+        - adminBearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AdminLimit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: action
+          in: query
+          required: false
+          description: Only rows with exactly this action, e.g. `failed_login`.
+          schema: { type: string, minLength: 1, maxLength: 255 }
+      x-admin-roles: [super_admin, support]
+      responses:
+        '200':
+          description: Audit log rows
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminAuditLogRow' }
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Pass as `cursor` to fetch the next page; null on the last page.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   /admin/webhooks/health:
     get:
       tags: [Admin]
@@ -2053,6 +2116,7 @@ components:
             - PAYLOAD_TOO_LARGE
             - PAYMENT_REQUEST_NOT_CANCELLABLE
             - WITHDRAWAL_NOT_FOUND
+            - API_KEY_LIMIT_REACHED
             - INTERNAL_ERROR
         field:
           type: string
@@ -2724,6 +2788,26 @@ components:
         created_at: { type: string, format: date-time }
         merchant_id: { type: string, format: uuid, nullable: true }
         merchant_name: { type: string, nullable: true }
+
+    AdminAuditLogRow:
+      type: object
+      required: [id, action, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        admin_user_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The acting admin; null for a failed login.
+        action: { type: string, example: failed_login }
+        resource_type: { type: string, nullable: true }
+        resource_id: { type: string, format: uuid, nullable: true }
+        ip_address: { type: string, nullable: true }
+        reason:
+          type: string
+          nullable: true
+          description: Why a login failed; null for admin requests.
+        created_at: { type: string, format: date-time }
 
     AdminWebhookHealthRow:
       type: object

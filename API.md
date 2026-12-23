@@ -641,6 +641,8 @@ Auth required (**JWT only** — a key cannot mint another key, so a leaked key c
 
 Body: `{ "environment": "test" }` — `test` or `live`, defaulting to `test`.
 
+**Limit:** a merchant can hold at most **10 active (non-revoked) keys**. Creating another returns `409` with code `API_KEY_LIMIT_REACHED` until one is revoked, so rotate by revoking the old key rather than accumulating new ones.
+
 `201` →
 ```json
 {
@@ -655,7 +657,7 @@ Body: `{ "environment": "test" }` — `test` or `live`, defaulting to `test`.
 > **`secret` is shown exactly once.** Only its Argon2 hash is stored, so we cannot show it again and neither can a database dump. Store it at the moment of creation; if it is lost, revoke the key and create another.
 
 ### `GET /api-keys`
-Auth required. Active (non-revoked) keys for the merchant, newest first. Returns `key_prefix`, never the secret — the prefix is what you display in a settings UI to let someone tell two keys apart.
+Auth required. Active (non-revoked) keys for the merchant, newest first, paginated like the other list endpoints: `?limit=` (default 50, max 200) and `?cursor=` (the previous page's `next_cursor`). Returns `{ "data": [...], "next_cursor": "..." | null }`; an invalid cursor is `400`. Each key has `key_prefix`, never the secret — the prefix is what you display in a settings UI to let someone tell two keys apart.
 
 ### `DELETE /api-keys/{id}`
 Auth required. Stamps `revoked_at`; the key stops authenticating immediately. `404` if the id doesn't exist, belongs to another merchant, or was already revoked — the three are deliberately indistinguishable.

@@ -130,6 +130,7 @@ pub async fn try_state() -> Result<AppState, TestDbError> {
         daily_withdrawal_limit_stroops: None,
         cngn_issuer: None,
         trust_proxy_headers: false,
+        trusted_proxy_count: 1,
         // Webhook tests deliver to a local mock receiver.
         webhook_allow_private_targets: true,
         // Unreachable on purpose: tests never talk to a real Horizon.
