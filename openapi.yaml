@@ -601,7 +601,9 @@ paths:
         Newest first, scoped to the authenticated merchant. Supports
         conditional requests: send back the `ETag` from a prior response as
         `If-None-Match` to get `304 Not Modified` when nothing changed.
-        Responses are `Cache-Control: private, no-cache`.
+        Responses are `Cache-Control: private, no-cache`. The ETag is weak
+        (`W/"..."`) and comes from a cheap aggregate over the merchant's
+        requests, so a `304` skips the page query entirely.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -1972,7 +1974,7 @@ components:
       description: Seconds to wait before retrying. Sent on 429 and 423 responses that carry retry_after_secs.
       schema: { type: integer, minimum: 0 }
     ETag:
-      description: Hash of the response payload. Echo it back as If-None-Match to poll cheaply.
+      description: Opaque validator for the response (a payload hash, or a weak W/"..." tag derived from the underlying rows). Echo it back as If-None-Match to poll cheaply.
       schema: { type: string }
 
   responses:

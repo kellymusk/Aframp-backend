@@ -196,6 +196,42 @@ async fn admin_dashboard_sends_security_headers() {
     assert_eq!(headers["x-content-type-options"], "nosniff");
 }
 
+/// #1603: a proxy or CDN must never cache the dashboard shell, or a stale
+/// inline script could outlive a security fix to it.
+#[tokio::test]
+async fn admin_dashboard_is_not_cacheable() {
+    let app = aframp::router(common::state().await);
+    let (status, _, headers) =
+        common::send_with_response_headers(app, "GET", "/admin", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        headers.get("etag").is_some(),
+        "dashboard should carry an ETag derived from the page"
+    );
+}
+
+/// Revalidating with the dashboard's ETag returns `304` while the security
+/// headers (including `no-store`) are still present.
+#[tokio::test]
+async fn admin_dashboard_revalidates_with_etag() {
+    let app = aframp::router(common::state().await);
+    let (_, _, headers) =
+        common::send_with_response_headers(app.clone(), "GET", "/admin", None, None).await;
+    let etag = headers["etag"].to_str().unwrap().to_string();
+
+    let (status, _, headers) = common::send_request_with_response_headers(
+        app,
+        "GET",
+        "/admin",
+        None,
+        None,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(headers.get("content-security-policy").is_some());
 /// The CSP on `GET /admin` must pin the SHA-256 of the exact inline script
 /// the same response serves (#1592), so the page's own script runs and any
 /// other inline script is blocked.

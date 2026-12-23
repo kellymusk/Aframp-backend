@@ -412,6 +412,27 @@ pub async fn list(
         None => None,
     };
 
+    // Cheap ETag (#1446/#1605): fingerprint the merchant's requests with one
+    // aggregate and answer 304 before running the page query when the client
+    // already holds this exact view.
+    let fingerprint = payment_requests::list_fingerprint(&state.db, merchant_id)
+        .await
+        .map_err(internal)?;
+    let list_etag = list_etag(
+        merchant_id,
+        &fingerprint,
+        &[
+            limit.to_string().as_str(),
+            params.cursor.as_deref().unwrap_or(""),
+            if include_cancelled { "1" } else { "0" },
+            status.unwrap_or(""),
+            state.cngn_issuer.as_deref().map(String::as_str).unwrap_or(""),
+        ],
+    );
+    if let Some(not_modified) = etag::not_modified(&headers, &list_etag) {
+        return Ok(not_modified);
+    }
+
     let rows = payment_requests::payment_requests_by_merchant_cursor(
         &state.db,
         merchant_id,
@@ -434,7 +455,34 @@ pub async fn list(
             id: v.id,
         },
     );
-    Ok(etag::conditional_json(&headers, &page))
+    Ok(etag::json_with_etag(&list_etag, &page))
+}
+
+/// Weak ETag for `GET /payment-requests`:
+/// `W/"<merchant_id>-<max_updated_at_ms>-<max_cancelled_at_ms>-<total>-<lapsed>-<params hash>"`.
+/// Weak because it is derived from row metadata rather than the body bytes.
+/// The query-parameter hash keeps different pages/filters from sharing a tag.
+fn list_etag(
+    merchant_id: Uuid,
+    fp: &payment_requests::ListFingerprint,
+    params: &[&str],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for p in params {
+        hasher.update(p.as_bytes());
+        hasher.update([0u8]);
+    }
+    let params_hash = hasher.finalize();
+    let ms = |t: Option<DateTime<Utc>>| t.map_or(0, |t| t.timestamp_millis());
+    format!(
+        "W/\"{merchant_id}-{}-{}-{}-{}-{:x}\"",
+        ms(fp.max_updated_at),
+        ms(fp.max_cancelled_at),
+        fp.total,
+        fp.lapsed,
+        params_hash[..8].iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)),
+    )
 }
 
 /// `POST /payment-requests/{id}/expire` — end a pending request immediately.

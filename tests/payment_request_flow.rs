@@ -1383,3 +1383,80 @@ async fn payment_request_public_endpoints_need_no_auth() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["content-type"], "image/png");
 }
+
+/// #1605: `GET /payment-requests` answers a repeated request carrying the
+/// current ETag with `304 Not Modified`, and a mutation invalidates it.
+#[tokio::test]
+async fn payment_request_list_returns_304_for_matching_etag() {
+    let app = aframp::router(state().await);
+    let (token, _) = ensure_merchant(&app, "pr_list_etag").await;
+    create_wallet(&app, &token).await;
+    let (status, created) = send(
+        app.clone(),
+        "POST",
+        "/payment-requests",
+        Some(&token),
+        Some(json!({ "amount_stroops": 10_000_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+
+    let (status, list, headers) = send_with_response_headers(
+        app.clone(),
+        "GET",
+        "/payment-requests",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list failed: {list}");
+    let etag = headers["etag"].to_str().unwrap().to_string();
+    assert!(etag.starts_with("W/\""), "list ETag should be weak: {etag}");
+    assert_eq!(headers["cache-control"], "private, no-cache");
+
+    let (status, body, headers) = common::send_request_with_response_headers(
+        app.clone(),
+        "GET",
+        "/payment-requests",
+        Some(&token),
+        None,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED, "expected 304: {body}");
+    assert_eq!(headers["etag"].to_str().unwrap(), etag);
+
+    // A different page/filter must not share the ETag.
+    let (status, _) = common::send_with_headers(
+        app.clone(),
+        "GET",
+        "/payment-requests?limit=1",
+        Some(&token),
+        None,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "other params must not 304");
+
+    // Cancelling a request changes the data, so the old ETag no longer matches.
+    let id = created["id"].as_str().unwrap();
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/payment-requests/{id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    let (status, _) = common::send_with_headers(
+        app,
+        "GET",
+        "/payment-requests",
+        Some(&token),
+        None,
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stale ETag must not 304");
+}
