@@ -112,25 +112,16 @@ pub async fn record_sweep(
     asset: &str,
     network: &str,
 ) -> Result<Payment, PaymentError> {
-    let existing = sqlx::query_as::<_, Payment>(&format!(
-        "SELECT {PAYMENT_COLUMNS}
-           FROM payments
-          WHERE tx_hash = $1",
-    ))
-    .bind(tx_hash)
-    .fetch_optional(db)
-    .await?;
-
-    if let Some(p) = existing {
-        return Ok(p);
-    }
-
-    sqlx::query_as::<_, Payment>(&format!(
+    // Use INSERT ... ON CONFLICT DO NOTHING to avoid a SELECT-then-INSERT
+    // race. Sweep rows are keyed on tx_hash alone (a sweep tx hash is globally
+    // unique; there is no multi-wallet fan-out for sweeps).
+    let inserted = sqlx::query_as::<_, Payment>(&format!(
         "INSERT INTO payments (
              merchant_id, wallet_id, wallet_address, tx_hash, amount_stroops, asset, network,
              status, payment_type
          )
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'confirmed', 'sweep')
+         ON CONFLICT (tx_hash) DO NOTHING
          RETURNING {PAYMENT_COLUMNS}",
     ))
     .bind(merchant_id)
@@ -140,6 +131,19 @@ pub async fn record_sweep(
     .bind(amount_stroops)
     .bind(asset)
     .bind(network)
+    .fetch_optional(db)
+    .await
+    .map_err(PaymentError::Database)?;
+
+    if let Some(payment) = inserted {
+        return Ok(payment);
+    }
+
+    // The row already existed; fetch and return it.
+    sqlx::query_as::<_, Payment>(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments WHERE tx_hash = $1",
+    ))
+    .bind(tx_hash)
     .fetch_one(db)
     .await
     .map_err(PaymentError::Database)
