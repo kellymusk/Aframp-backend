@@ -9,6 +9,7 @@ pub mod merchant_webhooks;
 pub mod otp;
 pub mod payment_requests;
 pub mod payments;
+pub mod sweep;
 pub mod users;
 pub mod wallets;
 pub mod withdrawals;

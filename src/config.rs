@@ -104,44 +104,10 @@ pub struct AppConfig {
     pub stellar_system_wallet: Arc<String>,
     pub stellar_horizon_url: String,
     pub stellar_poll_interval_secs: u64,
-    /// A single deposit above this many stroops is credited but flagged for
-    /// review (`MAX_SINGLE_DEPOSIT_STROOPS`, default 10,000 units).
-    pub max_single_deposit_stroops: i64,
-    /// A merchant's deposits of one asset totalling more than this within an
-    /// hour are flagged (`MAX_HOURLY_DEPOSIT_STROOPS`, default 50,000 units).
-    pub max_hourly_deposit_stroops: i64,
-    /// Maximum number of Horizon requests the deposit worker keeps in flight
-    /// at once. Bounds the fan-out when polling many wallet addresses so a
-    /// large merchant set doesn't open thousands of sockets simultaneously.
-    pub stellar_poll_concurrency: usize,
-    /// Poll passes a deposit must be seen in before its funds move from
-    /// `pending` to `available` (`STELLAR_MIN_CONFIRMATIONS`, default 1).
-    pub stellar_min_confirmations: i32,
-    pub wallet_encryption_key: SecretString,
-    pub paystack_secret_key: SecretString,
-    /// Keys the HMAC that OTP codes are stored under. A bare hash of a
-    /// 6-digit code is trivially reversible by anyone with DB read access
-    /// (only ~1M possible values) — this secret is what makes the digest
-    /// unrecoverable without it. Never reused for anything else.
-    pub otp_hmac_secret: SecretString,
-    pub otp_provider: OtpProviderKind,
-    /// Required when `otp_provider` is `Termii`; absent when it's `Mock`.
-    pub termii_api_key: Option<SecretString>,
-    pub termii_sender_id: Option<String>,
-    /// Optional dedicated secret for verifying `X-Termii-Signature` on the
-    /// delivery-status webhook. Falls back to `termii_api_key` when unset.
-    pub termii_webhook_secret: Option<SecretString>,
-    /// Stellar account that issues cNGN (`CNGNX_ISSUER_ADDRESS`). cNGN
-    /// payment requests only get a SEP-0007 URI when this is set — a guessed
-    /// issuer would silently misdirect a customer's payment.
-    pub cngn_issuer_address: Option<String>,
-    /// `TRUST_PROXY_HEADERS`: set when a reverse proxy you control sits in
-    /// front of the app and appends `X-Forwarded-For`. Off by default.
-    pub trust_proxy_headers: bool,
-    /// `WEBHOOK_ALLOW_PRIVATE_TARGETS`: accept localhost/private webhook URLs.
-    /// Never enable in production: it lets merchants aim the backend at
-    /// internal services.
-    pub webhook_allow_private_targets: bool,
+    pub stellar_sweep_interval_secs: u64,
+    pub stellar_sweep_min_balance_stroops: i64,
+    pub wallet_encryption_key: Arc<String>,
+    pub paystack_secret_key: Arc<String>,
     /// Browser origins allowed to call this API. The merchant frontend is a
     /// separate origin, so without this every request fails CORS preflight.
     pub cors_allowed_origins: Vec<String>,
@@ -304,25 +270,23 @@ impl AppConfig {
             stellar_min_confirmations: std::env::var("STELLAR_MIN_CONFIRMATIONS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .filter(|n: &i32| *n >= 1)
-                .unwrap_or(1),
-            wallet_encryption_key: SecretString::new(env("WALLET_ENCRYPTION_KEY")?),
-            paystack_secret_key: SecretString::new(env("PAYSTACK_SECRET_KEY")?),
-            otp_hmac_secret: secret("OTP_HMAC_SECRET")?,
-            otp_provider,
-            termii_api_key,
-            termii_sender_id,
-            cors_allowed_origins: parse_cors_origins(
-                &std::env::var("CORS_ALLOWED_ORIGINS")
-                    .unwrap_or_else(|_| "http://localhost:3001".into()),
-            )?,
-            termii_webhook_secret: std::env::var("TERMII_WEBHOOK_SECRET")
+                .unwrap_or(60),
+            stellar_sweep_interval_secs: std::env::var("STELLAR_SWEEP_INTERVAL_SECS")
                 .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(SecretString::new),
-            cngn_issuer_address,
-            trust_proxy_headers: flag("TRUST_PROXY_HEADERS", false)?,
-            webhook_allow_private_targets: flag("WEBHOOK_ALLOW_PRIVATE_TARGETS", false)?,
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3600), // Default: sweep every hour
+            stellar_sweep_min_balance_stroops: std::env::var("STELLAR_SWEEP_MIN_BALANCE_STROOPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50_000_000), // Default: 5 XLM minimum
+            wallet_encryption_key: Arc::new(env("WALLET_ENCRYPTION_KEY")?),
+            paystack_secret_key: Arc::new(env("PAYSTACK_SECRET_KEY")?),
+            cors_allowed_origins: std::env::var("CORS_ALLOWED_ORIGINS")
+                .unwrap_or_else(|_| "http://localhost:3001".into())
+                .split(',')
+                .map(|origin| origin.trim().to_string())
+                .filter(|origin| !origin.is_empty())
+                .collect(),
             cookie: CookieConfig {
                 secure: cookie_secure,
                 same_site: cookie_same_site,

@@ -8,18 +8,11 @@ use crate::blockchain::stellar::{
     AddressCursor, BlockchainListener, DetectedDeposit, StellarListener,
 };
 use crate::models::{NewPayment, UpdateBalance, UpdatePaymentStatus};
-use crate::services::{balances, merchant_webhooks, payment_requests, payments, wallets};
+use crate::services::{balances, payment_requests, payments, sweep, wallets};
 use crate::AppState;
 
-pub async fn run(
-    state: Arc<AppState>,
-    horizon_url: String,
-    poll_interval_secs: u64,
-    poll_concurrency: usize,
-    min_confirmations: i32,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let listener = StellarListener::new(horizon_url).with_concurrency(poll_concurrency);
+pub async fn run(state: Arc<AppState>, horizon_url: String, poll_interval_secs: u64) {
+    let listener = StellarListener { horizon_url: horizon_url.clone() };
 
     // A poll in progress always runs to completion; shutdown is only observed
     // between polls, so a deposit is never left half-processed.
@@ -66,19 +59,41 @@ pub async fn poll_once<L: BlockchainListener + ?Sized>(
     poll_once_with_confirmations(db, listener, 1, None).await
 }
 
-/// One poll pass: record newly detected deposits (credited to `pending`),
-/// then promote deposits that have waited `min_confirmations` passes to
-/// `available` (`STELLAR_MIN_CONFIRMATIONS`).
-#[tracing::instrument(skip_all, err)]
-pub async fn poll_once_with_confirmations<L: BlockchainListener + ?Sized>(
-    db: &PgPool,
-    listener: &L,
-    min_confirmations: i32,
-    webhook_secret: Option<&str>,
-) -> Result<(), String> {
-    // Deposits already waiting gain a confirmation for this pass; new ones
-    // recorded below start at one.
-    payments::age_verified_deposits(db)
+/// Runs the sweep worker that periodically moves funds from merchant wallets
+/// to the platform wallet. Runs on a separate schedule from deposit polling.
+pub async fn run_sweep_worker(
+    state: Arc<AppState>,
+    horizon_url: String,
+    platform_wallet: String,
+    sweep_interval_secs: u64,
+    min_balance_stroops: i64,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(sweep_interval_secs)).await;
+        
+        match sweep::sweep_all_wallets(
+            &state.db,
+            &horizon_url,
+            &platform_wallet,
+            &state.wallet_encryption_key,
+            min_balance_stroops,
+        )
+        .await
+        {
+            Ok(transactions) => {
+                if !transactions.is_empty() {
+                    tracing::info!(count = transactions.len(), "swept wallets");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "sweep worker failed");
+            }
+        }
+    }
+}
+
+async fn poll_once(db: &PgPool, listener: &StellarListener) -> Result<(), String> {
+    let addresses: Vec<String> = wallets::all_wallets(db)
         .await
         .map_err(|e| e.to_string())?;
 
