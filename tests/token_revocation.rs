@@ -262,3 +262,71 @@ async fn tokens_are_rejected_after_account_deletion() {
         "deleted-account token must stay rejected: {body}"
     );
 }
+/// Signs a token the way the server did before `jti` existed: valid signature,
+/// not expired, but with no `jti` (and no `orig_iat`) in its claims.
+fn legacy_token_without_jti(user_id: uuid::Uuid, merchant_id: Option<uuid::Uuid>) -> String {
+    use aframp::auth::jwt::Claims;
+
+    let now = chrono::Utc::now();
+    let iat = now.timestamp() as usize;
+    let claims = Claims {
+        sub: user_id,
+        merchant_id,
+        is_admin: false,
+        iat,
+        exp: (now + chrono::Duration::hours(1)).timestamp() as usize,
+        orig_iat: 0,
+        jti: None,
+    };
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(b"integration-test-secret"),
+    )
+    .expect("legacy token must sign")
+}
+
+/// #1618 — a legacy token has no `jti`, so `POST /logout` cannot put anything
+/// on the revocation list for it (`jwt::revoke` returns `Ok(())` early). Logout
+/// must still succeed, and the token keeps working afterwards. This test
+/// documents that known limitation; the modern-token behaviour is covered by
+/// `logged_out_token_is_rejected_on_the_next_request` above.
+#[tokio::test]
+async fn logout_with_a_legacy_token_without_jti_succeeds_but_cannot_revoke_it() {
+    let state = state().await;
+    let app = aframp::router(state);
+    let (token, merchant_id) = ensure_merchant(&app, "legacy_jti_logout").await;
+
+    let (status, me) = send(app.clone(), "GET", "/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    let user_id: uuid::Uuid = me["user_id"].as_str().unwrap().parse().unwrap();
+    let merchant_id: uuid::Uuid = merchant_id.parse().unwrap();
+
+    let legacy = legacy_token_without_jti(user_id, Some(merchant_id));
+    let claims = aframp::auth::jwt::verify("integration-test-secret", &legacy).unwrap();
+    assert!(claims.jti.is_none(), "the forged token must carry no jti");
+
+    // The legacy token is accepted before logout.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&legacy), None).await;
+    assert_eq!(status, StatusCode::OK, "legacy token should work: {body}");
+
+    // Logout succeeds with no error even though there is nothing to revoke.
+    let (status, body) = send(app.clone(), "POST", "/logout", Some(&legacy), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "logout must not fail: {body}");
+
+    // Known limitation: with no `jti` it was never blacklisted, so it still works.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&legacy), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a jti-less token cannot be revoked and is still accepted: {body}"
+    );
+
+    // A second logout is just as harmless.
+    let (status, _) = send(app.clone(), "POST", "/logout", Some(&legacy), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Logging out the legacy token does not touch the user's modern session.
+    let (status, body) = send(app.clone(), "GET", "/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "other sessions unaffected: {body}");
+}
