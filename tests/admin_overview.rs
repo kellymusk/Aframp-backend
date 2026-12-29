@@ -182,6 +182,68 @@ async fn admin_overview_ignores_uncommitted_writes() {
     assert_eq!(after.total_users, before.total_users);
 }
 
+/// #1613: the totals must come from one snapshot. A writer commits a user and
+/// its merchant together (`create_verified` does both in one transaction), so
+/// whatever the overview reports, `total_users - total_merchants` must be the
+/// same every time: a commit that lands between two of the aggregates would
+/// show up in one and not the other and change the gap.
+///
+/// This relies on nothing else in the test database inserting a user without
+/// a merchant (or the reverse) while it runs.
+#[tokio::test]
+async fn admin_overview_is_consistent_under_concurrent_inserts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let state = state().await;
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writer = {
+        let (db, stop) = (state.db.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut inserted = 0u32;
+            while !stop.load(Ordering::Relaxed) && inserted < 300 {
+                let id = uuid::Uuid::new_v4();
+                let email = format!("consistency-{}@example.com", id.simple());
+                let phone = format!("+2347{:010}", (id.as_u128() as u64) % 10_000_000_000);
+                aframp::services::users::create_verified(&db, &email, "x", "Consistency", &phone)
+                    .await
+                    .expect("create a user and its merchant");
+                inserted += 1;
+            }
+            inserted
+        })
+    };
+
+    let mut gaps = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let overview = aframp::services::admin::overview(&state.db)
+            .await
+            .expect("overview");
+        gaps.insert(overview.total_users - overview.total_merchants);
+        tokio::task::yield_now().await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let inserted = writer.await.expect("writer task");
+
+    assert!(inserted > 0, "the writer never committed a row, so nothing was tested");
+    assert_eq!(
+        gaps.len(),
+        1,
+        "users - merchants changed between overviews ({gaps:?}): a commit was seen by one aggregate and not the other"
+    );
+
+    // The transactional variant gives the same guarantee.
+    let a = aframp::services::admin::overview_in_transaction(&state.db)
+        .await
+        .expect("overview in transaction");
+    assert_eq!(
+        a.total_users - a.total_merchants,
+        *gaps.iter().next().unwrap(),
+        "overview_in_transaction disagrees with overview about users - merchants"
+    );
+}
+
 /// #1209: a merchant with wallets on more than one network must still be
 /// listed once by the admin merchants query.
 #[tokio::test]

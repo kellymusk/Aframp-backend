@@ -6,7 +6,8 @@
 mod common;
 
 use aframp::models::UpdateBalance;
-use aframp::services::balances;
+use aframp::models::NewWithdrawal;
+use aframp::services::{balances, withdrawals};
 use uuid::Uuid;
 
 use common::{available_balance, ensure_merchant, seed_balance, state};
@@ -62,4 +63,55 @@ async fn negative_delta_below_zero_is_rejected_and_balance_unchanged() {
         "expected a descriptive CHECK violation, got {err}"
     );
     assert_eq!(available_balance(&state.db, &merchant_id, "XLM").await, 100);
+}
+
+#[tokio::test]
+async fn concurrent_withdrawals_serialize_on_the_balance_row() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (_, merchant_id) = ensure_merchant(&app, "bal_nonneg_concurrent").await;
+    seed_balance(&state.db, &merchant_id, "cNGN", 10_000_000).await;
+    let merchant_id = Uuid::parse_str(&merchant_id).unwrap();
+
+    let withdrawal = |amount| NewWithdrawal {
+        merchant_id,
+        amount_stroops: amount,
+        asset: "cNGN".into(),
+        bank_code: "058".into(),
+        account_number: "0123456789".into(),
+        idempotency_key: None,
+    };
+
+    // The guarded UPDATE (`available >= amount`) takes a row lock in Postgres.
+    // The second 60% request therefore observes the first committed debit and
+    // cannot double-spend the same balance.
+    let (first, second) = tokio::join!(
+        withdrawals::create_withdrawal(
+            &state.db,
+            state.payment_provider.as_ref(),
+            withdrawal(6_000_000),
+            None,
+        ),
+        withdrawals::create_withdrawal(
+            &state.db,
+            state.payment_provider.as_ref(),
+            withdrawal(6_000_000),
+            None,
+        ),
+    );
+    let outcomes = [first, second];
+    assert_eq!(
+        outcomes.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "exactly one withdrawal should acquire enough balance"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| matches!(result, &Err(withdrawals::WithdrawalError::InsufficientBalance)))
+            .count(),
+        1,
+        "the losing request must return InsufficientBalance"
+    );
+    assert_eq!(available_balance(&state.db, &merchant_id.to_string(), "cNGN").await, 4_000_000);
 }

@@ -17,7 +17,8 @@ pub mod validation;
 
 pub use auth::cookie::{CookieConfig, SameSite};
 pub use config::{
-    AppConfig, OtpProviderKind, SecretBytes, SecretString, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    AppConfig, Config, OtpProviderKind, SecretBytes, SecretString, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    REQUIRED_VARS, TERMII_REQUIRED_VARS,
 };
 
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -72,6 +73,10 @@ pub struct AppState {
     pub cngn_issuer: Option<std::sync::Arc<String>>,
     /// Take the client IP from `X-Forwarded-For` (see [`client_ip::client_ip`]).
     pub trust_proxy_headers: bool,
+    /// How many reverse proxies we run in front of the app
+    /// (`TRUSTED_PROXY_COUNT`); only that many rightmost `X-Forwarded-For`
+    /// entries are believed. Ignored unless `trust_proxy_headers` is set.
+    pub trusted_proxy_count: usize,
     /// Let merchants register webhook URLs on localhost/private networks
     /// (`WEBHOOK_ALLOW_PRIVATE_TARGETS`; for tests and local development only).
     pub webhook_allow_private_targets: bool,
@@ -132,6 +137,9 @@ pub async fn build_state(config: &AppConfig) -> Result<AppState, Box<dyn std::er
         OtpProviderKind::Mock => std::sync::Arc::new(otp::mock::MockOtpProvider),
     };
     let (admin_events, _) = broadcast::channel(256);
+    // Periodically drop expired login rate-limit counters so the
+    // `login_attempts` table cannot grow without bound.
+    services::login_rate_limit::spawn_purge_task(db.clone());
     Ok(AppState {
         db,
         jwt_secret: config.jwt_secret.clone(),
@@ -150,6 +158,7 @@ pub async fn build_state(config: &AppConfig) -> Result<AppState, Box<dyn std::er
         daily_withdrawal_limit_stroops: config.daily_withdrawal_limit_stroops,
         cngn_issuer: config.cngn_issuer_address.clone().map(std::sync::Arc::new),
         trust_proxy_headers: config.trust_proxy_headers,
+        trusted_proxy_count: config.trusted_proxy_count,
         webhook_allow_private_targets: config.webhook_allow_private_targets,
         stellar_horizon_url: std::sync::Arc::new(config.stellar_horizon_url.clone()),
         is_production: config.is_production(),
@@ -185,7 +194,7 @@ pub fn security_headers_layer(
             if is_production {
                 response.headers_mut().insert(
                     axum::http::header::STRICT_TRANSPORT_SECURITY,
-                    axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+                    axum::http::HeaderValue::from_static(middleware::HSTS_VALUE),
                 );
             }
             response
@@ -279,6 +288,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/merchants/me",
             axum::routing::get(api::merchants::get).patch(api::merchants::update),
         )
+        .route("/me/merchant", axum::routing::get(api::merchants::get_me_merchant))
         .route(
             "/merchants/me/email/confirm",
             axum::routing::post(api::merchants::confirm_email),
@@ -349,14 +359,29 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/admin", axum::routing::get(api::admin::dashboard))
         .route("/admin/overview", axum::routing::get(api::admin::overview))
         .route(
+            "/admin/audit-log",
+            axum::routing::get(api::admin::audit_log),
+        )
+        .route(
             "/admin/merchants",
             axum::routing::get(api::admin::merchants),
         )
         .route("/admin/users", axum::routing::get(api::admin::users))
+        .route("/admin/users/{id}", axum::routing::get(api::admin::user))
         .route("/admin/wallets", axum::routing::get(api::admin::wallets))
+        .route(
+            "/admin/merchants/{id}/wallets",
+            axum::routing::get(api::admin::merchant_wallets),
+        )
         .route(
             "/admin/transactions",
             axum::routing::get(api::admin::transactions),
+        )
+        .route(
+            "/admin/transactions/{id}",
+            axum::routing::get(api::admin::transaction_by_id),
+            "/admin/payments/{id}",
+            axum::routing::get(api::admin::payment),
         )
         .route(
             "/admin/withdrawals",
@@ -423,6 +448,7 @@ mod cors_tests {
             daily_withdrawal_limit_stroops: None,
             cngn_issuer: None,
             trust_proxy_headers: false,
+            trusted_proxy_count: 1,
             webhook_allow_private_targets: false,
             stellar_horizon_url: std::sync::Arc::new("http://127.0.0.1:9".to_string()),
             is_production: false,

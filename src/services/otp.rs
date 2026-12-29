@@ -245,12 +245,12 @@ pub async fn verify(
         "SELECT id, purpose, user_id, pending_email, pending_password_hash, pending_name,
                 phone_number, code_hash, attempts, max_attempts, expires_at, consumed_at,
                 last_sent_at, created_at
-           FROM otp_challenges WHERE id = $1",
+           FROM otp_challenges
+          WHERE id = $1 AND consumed_at IS NULL",
     )
     .bind(challenge_id)
     .fetch_optional(db)
     .await?
-    .filter(|c| c.consumed_at.is_none())
     .ok_or(OtpError::ChallengeNotFound)?;
 
     if Utc::now() > challenge.expires_at {
@@ -423,9 +423,6 @@ async fn upsert_challenge(
     .await?;
 
     if let Some(existing) = existing {
-        let since_last = now - existing.last_sent_at;
-        if since_last < Duration::seconds(RESEND_COOLDOWN_SECS) {
-            let retry_after_secs = (RESEND_COOLDOWN_SECS - since_last.num_seconds()).max(0) as u64;
         let elapsed = now.signed_duration_since(existing.last_sent_at);
         if elapsed < Duration::seconds(RESEND_COOLDOWN_SECS) {
             let retry_after_secs = (RESEND_COOLDOWN_SECS - elapsed.num_seconds()).max(0) as u64;
@@ -436,22 +433,17 @@ async fn upsert_challenge(
         let code_hash = hash_code(hmac_secret, existing.id, &code);
         sqlx::query(
             "UPDATE otp_challenges
-                SET code_hash = $2, attempts = 0, expires_at = $3, last_sent_at = $4
                 SET code_hash = $2, attempts = 0, expires_at = $3, last_sent_at = now()
               WHERE id = $1",
         )
         .bind(existing.id)
         .bind(&code_hash)
         .bind(now + Duration::seconds(CODE_TTL_SECS))
-        .bind(now)
         .execute(db)
         .await?;
         return Ok((existing.id, code));
     }
 
-    let recent_sends: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM otp_challenges
-          WHERE phone_number = $1 AND purpose = $2 AND created_at > $3",
     // Spam cap: count fresh challenges created in the last hour for this
     // phone+purpose. Consumed rows are excluded so completed flows don't
     // count against the user.
@@ -462,7 +454,6 @@ async fn upsert_challenge(
     )
     .bind(new.phone_number)
     .bind(new.purpose)
-    .bind(now - Duration::hours(1))
     .fetch_one(db)
     .await?;
     if recent_sends >= MAX_SENDS_PER_HOUR {
@@ -473,14 +464,12 @@ async fn upsert_challenge(
 
     let challenge_id = Uuid::new_v4();
     let code = generate_code();
-    let code_hash = hash_code(hmac_secret, id, &code);
     let code_hash = hash_code(hmac_secret, challenge_id, &code);
 
     sqlx::query(
         "INSERT INTO otp_challenges
             (id, purpose, user_id, pending_email, pending_password_hash, pending_name,
              phone_number, code_hash, attempts, max_attempts, expires_at, last_sent_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, $11)",
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, now())",
     )
     .bind(challenge_id)
@@ -493,7 +482,6 @@ async fn upsert_challenge(
     .bind(&code_hash)
     .bind(MAX_ATTEMPTS)
     .bind(now + Duration::seconds(CODE_TTL_SECS))
-    .bind(now)
     .execute(db)
     .await?;
 

@@ -268,6 +268,7 @@ const ADMIN_ROUTES: &[&str] = &[
     "/admin/users",
     "/admin/users/1",
     "/admin/transactions",
+    "/admin/transactions/00000000-0000-0000-0000-000000000001",
     "/admin/payment-requests",
     "/admin/withdrawals",
     "/admin/settings",

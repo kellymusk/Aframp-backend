@@ -53,6 +53,12 @@ withdrawals, payment requests). This is the highest-value target.
 cargo mutants --file 'src/services/**' -- --test-threads=4
 ```
 
+For a fast auth-focused check, target the OTP service directly:
+
+```bash
+cargo mutants --file 'src/services/otp.rs' -- --test-threads=4
+```
+
 ### Focused run: `src/auth/`
 
 The auth layer (JWT signing, password hashing, OTP) is security-sensitive.

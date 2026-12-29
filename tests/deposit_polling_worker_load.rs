@@ -15,6 +15,12 @@
 //! 5. **Scale-limit documentation** — a `#[test]` that computes and prints the
 //!    theoretical throughput ceiling given `STELLAR_POLL_INTERVAL_SECS` and an
 //!    estimated per-address HTTP latency.
+//! 6. **500-wallet poll cycle** (#1602) — the production target for
+//!    `STELLAR_POLL_CONCURRENCY`: 500 wallets are polled through a listener that
+//!    models Horizon's per-address latency with the same bounded fan-out as
+//!    `StellarListener`, and the cycle must finish within
+//!    `POLL_CYCLE_MAX_SECS` (default 30 s). Results are recorded in
+//!    `docs/benchmarks/1602-deposit-poll-500-wallets.md`.
 //!
 //! ## Running
 //!
@@ -306,6 +312,111 @@ async fn slow_listener_100_addresses_completes_within_budget() {
     );
 }
 
+// ── high wallet count (#1602) ────────────────────────────────────────────────
+
+/// Production target for one poll cycle.
+const HIGH_WALLET_COUNT: usize = 500;
+
+/// Per-address Horizon latency the high-count tests simulate.
+const SIMULATED_HORIZON_LATENCY: Duration = Duration::from_millis(20);
+
+/// Concurrency the high-count tests poll with: the `STELLAR_POLL_CONCURRENCY`
+/// default.
+const HIGH_COUNT_CONCURRENCY: usize = 50;
+
+/// Upper bound on one poll cycle's wall-clock time. Override with
+/// `POLL_CYCLE_MAX_SECS` to tighten it on fast CI hardware or loosen it on a
+/// slow shared database.
+fn poll_cycle_threshold() -> Duration {
+    let secs = std::env::var("POLL_CYCLE_MAX_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30);
+    Duration::from_secs(secs)
+}
+
+/// Models `StellarListener::fetch_deposits_since`: one simulated Horizon call
+/// per address, at most `concurrency` in flight (`buffer_unordered`), each
+/// taking `latency` and returning one deposit. Records the peak number of
+/// calls in flight so tests can check the fan-out really is bounded.
+struct ConcurrentHorizonListener {
+    latency: Duration,
+    concurrency: usize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+impl ConcurrentHorizonListener {
+    fn new(latency: Duration, concurrency: usize) -> Self {
+        Self {
+            latency,
+            concurrency: concurrency.max(1),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    async fn fetch_one(&self, address: &str) -> DetectedDeposit {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(self.latency).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        AllSucceedListener::make_deposit(address)
+    }
+}
+
+#[async_trait]
+impl BlockchainListener for ConcurrentHorizonListener {
+    async fn fetch_deposits(&self, addresses: &[String]) -> Result<Vec<DetectedDeposit>, String> {
+        use futures_util::stream::{self, StreamExt};
+        Ok(stream::iter(addresses)
+            .map(|address| self.fetch_one(address))
+            .buffer_unordered(self.concurrency)
+            .collect()
+            .await)
+    }
+}
+
+/// In-memory: 500 addresses at the default concurrency finish in roughly
+/// `500 / 50 × 20 ms ≈ 200 ms`, never exceed the concurrency cap, and are far
+/// faster than the `500 × 20 ms = 10 s` a sequential poll would take.
+#[tokio::test]
+async fn poll_500_addresses_with_bounded_concurrency() {
+    let listener =
+        ConcurrentHorizonListener::new(SIMULATED_HORIZON_LATENCY, HIGH_COUNT_CONCURRENCY);
+    let addresses = mock_addresses(HIGH_WALLET_COUNT);
+
+    let start = std::time::Instant::now();
+    let deposits = listener.fetch_deposits(&addresses).await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(deposits.len(), HIGH_WALLET_COUNT);
+    assert_eq!(listener.calls.load(Ordering::Relaxed), HIGH_WALLET_COUNT);
+    let peak = listener.peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= HIGH_COUNT_CONCURRENCY,
+        "fan-out exceeded STELLAR_POLL_CONCURRENCY: {peak} > {HIGH_COUNT_CONCURRENCY}"
+    );
+    let sequential = SIMULATED_HORIZON_LATENCY * HIGH_WALLET_COUNT as u32;
+    assert!(
+        elapsed < sequential / 4,
+        "500 addresses took {elapsed:?}; bounded concurrency should be far below the \
+         sequential {sequential:?}"
+    );
+    assert!(
+        elapsed < poll_cycle_threshold(),
+        "poll cycle over 500 addresses took {elapsed:?}"
+    );
+    println!(
+        "500 addresses, concurrency {HIGH_COUNT_CONCURRENCY}, \
+         {SIMULATED_HORIZON_LATENCY:?}/call: {elapsed:?} (peak in flight {peak})"
+    );
+}
+
 // ── database-backed tests ─────────────────────────────────────────────────────
 
 /// Seeds `n` merchants, each with one Stellar wallet, straight into the
@@ -396,6 +507,58 @@ async fn poll_once_records_deposits_at_scale() {
             .expect("poll cycle");
         assert_eq!(payments_for(&state.db, &many).await, 100);
     }
+
+    // #1602: 500 wallets — the production target for STELLAR_POLL_CONCURRENCY.
+    // Kept in this test (not a separate one) because a cycle scans every wallet
+    // in the database, so a parallel test would credit these wallets too. The
+    // cycle also covers any wallets left by earlier runs, so the measured time
+    // is an upper bound for exactly 500.
+    let high = seed_wallets(&state.db, HIGH_WALLET_COUNT).await;
+    let listener =
+        ConcurrentHorizonListener::new(SIMULATED_HORIZON_LATENCY, HIGH_COUNT_CONCURRENCY);
+    let threshold = poll_cycle_threshold();
+
+    let start = std::time::Instant::now();
+    aframp::blockchain::worker::poll_once(&state.db, &listener)
+        .await
+        .expect("500-wallet poll cycle");
+    let first_cycle = start.elapsed();
+    assert_eq!(
+        payments_for(&state.db, &high).await,
+        HIGH_WALLET_COUNT as i64,
+        "every one of the 500 wallets must be credited exactly once"
+    );
+    assert!(
+        listener.peak_in_flight.load(Ordering::SeqCst) <= HIGH_COUNT_CONCURRENCY,
+        "fan-out exceeded STELLAR_POLL_CONCURRENCY"
+    );
+
+    // A second cycle sees the same deposits again (the dedupe path) and must
+    // neither duplicate payments nor blow the budget.
+    let start = std::time::Instant::now();
+    aframp::blockchain::worker::poll_once(&state.db, &listener)
+        .await
+        .expect("500-wallet re-poll cycle");
+    let second_cycle = start.elapsed();
+    assert_eq!(payments_for(&state.db, &high).await, HIGH_WALLET_COUNT as i64);
+
+    println!(
+        "\n=== 500-wallet poll cycle (#1602) ===\n\
+         concurrency:                {HIGH_COUNT_CONCURRENCY}\n\
+         simulated Horizon latency:  {SIMULATED_HORIZON_LATENCY:?}\n\
+         first cycle (new deposits): {first_cycle:?}\n\
+         second cycle (all dedupe):  {second_cycle:?}\n\
+         threshold:                  {threshold:?}"
+    );
+    assert!(
+        first_cycle < threshold,
+        "500-wallet poll cycle took {first_cycle:?}, over the {threshold:?} budget \
+         (POLL_CYCLE_MAX_SECS)"
+    );
+    assert!(
+        second_cycle < threshold,
+        "500-wallet re-poll cycle took {second_cycle:?}, over the {threshold:?} budget"
+    );
 }
 
 // ── scale-limit documentation ─────────────────────────────────────────────────

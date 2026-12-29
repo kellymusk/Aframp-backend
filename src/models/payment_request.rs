@@ -22,6 +22,10 @@ pub struct PaymentRequest {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub description: Option<String>,
+    /// Optional `Idempotency-Key` the request was created with (#1648). A
+    /// retry with the same `(merchant_id, idempotency_key)` returns this row
+    /// instead of creating a second request for the same order.
+    pub idempotency_key: Option<String>,
 }
 
 impl PaymentRequest {

@@ -7,6 +7,18 @@ from `create_withdrawal_idempotent()` in `src/services/withdrawals.rs`.
 Paystack accepted the transfer, but the withdrawal row is still `pending` with
 no `provider_reference`. **Do not refund the merchant** — the money has left.
 
+## Failure-mode triage
+
+- **Pre-commit failure:** no withdrawal was inserted and no balance was debited.
+  This is a normal validation or insufficient-balance response; do not create a
+  manual row or refund anything.
+- **Post-commit Paystack failure:** the service marks the withdrawal `failed`
+  and refunds the debit in one compensating transaction. Confirm the row and
+  provider status before intervening; never issue a second refund.
+- **Post-payout record failure:** use the steps below. The provider has accepted
+  funds but the local row lacks its reference, so reconciliation must attach
+  the reference rather than refunding the merchant.
+
 ## 1. Gather details from the log
 
 Note `withdrawal_id`, `transfer_code` and `provider` from the log entry.
@@ -45,3 +57,7 @@ path (which refunds the balance) rather than refunding by hand.
 ## 4. Record the incident
 
 Log the withdrawal id, transfer code and the action taken in the ops channel.
+Link the incident to the withdrawal row and retain the provider response for
+the audit trail. If the transfer is still `pending`, re-check it after the
+provider's normal settlement window; if it is `failed` or `reversed`, use the
+standard failure/refund path and record the reconciliation decision.

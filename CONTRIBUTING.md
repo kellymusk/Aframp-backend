@@ -148,6 +148,22 @@ See `docs/middleware-scope-refactor.md` for the middleware architecture. A route
 that lands in the wrong scope is a security bug, and the middleware scope test
 is what catches it — do not skip this step when adding routes.
 
+## Examples
+
+The `examples/` directory contains runnable binaries that exercise the backend end-to-end. `cargo test` does **not** compile examples by default, so a broken example can silently slip through the test suite.
+
+**After any change to the service layer (`src/services/`, `src/handlers/`, or `src/routes/`)**, verify that the examples still compile:
+
+```bash
+cargo build --examples
+```
+
+The CI workflow `.github/workflows/examples-compile.yml` runs this check on every push, but catching the failure locally is faster.
+
+If a service function's signature changes (new required parameter, renamed type, removed field), update any examples that call that function in the same PR. Leave a note in the PR description explaining what changed and why.
+
+---
+
 ## Reporting Issues
 
 Use the GitHub issue tracker. See `.github/ISSUE_TEMPLATE/` for templates covering bugs, feature requests, and security vulnerabilities.

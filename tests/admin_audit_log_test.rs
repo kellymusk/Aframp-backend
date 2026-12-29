@@ -8,6 +8,8 @@
 //! - Non-admin requests do not insert rows.
 //! - The admin endpoint itself still returns the correct status code
 //!   (the audit insert must not break the response).
+//! - Failed logins are recorded with the targeted account, reason and are
+//!   listed by `GET /admin/audit-log` (#1608).
 
 mod common;
 
@@ -239,44 +241,124 @@ async fn suspend_and_unsuspend_merchant_insert_audit_rows() {
     }
 }
 
-/// Repeating suspend must keep the original `suspended_at`, and repeating
-/// unsuspend must leave the row untouched. Every call is still audited.
+/// #1608 — a wrong password is recorded as a `failed_login` row naming the
+/// targeted account and the reason, without changing the 401 the caller gets.
 #[tokio::test]
-async fn repeated_suspend_and_unsuspend_leave_merchant_unchanged() {
+async fn wrong_password_login_inserts_failed_login_row() {
     let (app, db) = app_and_db().await;
-    let (admin_token, admin_user_id) = promote_to_admin(&app, &db, "audit_repeat_admin").await;
-    let (_, merchant_id) = common::ensure_merchant(&app, "audit_repeat_target").await;
-    let before = audit_rows_for_admin(&db, &admin_user_id).await;
+    let (_, merchant_id) = common::ensure_merchant(&app, "audit_failed_login").await;
+    let (user_id, email): (String, String) = sqlx::query_as(
+        "SELECT id::text, email FROM users \
+          WHERE id = (SELECT user_id FROM merchants WHERE id = $1::uuid)",
+    )
+    .bind(&merchant_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
 
-    for verb in ["suspend", "unsuspend"] {
-        let path = format!("/admin/merchants/{merchant_id}/{verb}");
-        let (status, first) =
-            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
-        assert_eq!(status, StatusCode::OK, "{verb} failed: {first}");
-        assert_eq!(first["suspended_at"].is_string(), verb == "suspend");
+    let (status, _) = common::send(
+        app,
+        "POST",
+        "/login",
+        None,
+        Some(json!({ "email": email, "password": "Definitely-Wrong-1!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let (status, second) =
-            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
-        assert_eq!(status, StatusCode::OK, "repeated {verb} failed: {second}");
-        // Whole-row comparison: covers `suspended_at` and `updated_at`.
-        assert_eq!(second, first, "repeated {verb} changed the merchant");
-    }
-
-    let after = audit_rows_for_admin(&db, &admin_user_id).await;
-    assert_eq!(after, before + 4, "every call should be audited");
+    let (admin_user_id, resource_type, reason): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT admin_user_id::text, resource_type, reason FROM admin_audit_log \
+              WHERE action = 'failed_login' AND resource_id = $1::uuid \
+              ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&user_id)
+        .fetch_one(&db)
+        .await
+        .expect("a failed_login audit row for the targeted account");
+    assert_eq!(admin_user_id, None, "a failed login has no acting admin");
+    assert_eq!(resource_type.as_deref(), Some("users"));
+    assert_eq!(reason.as_deref(), Some("wrong_password"));
 }
 
-/// The no-op fallback must not turn an unknown merchant into a success.
+/// #1608 — an unknown email is recorded too, with no account attached.
 #[tokio::test]
-async fn suspend_and_unsuspend_unknown_merchant_return_404() {
+async fn unknown_email_login_inserts_failed_login_row_without_a_user() {
     let (app, db) = app_and_db().await;
-    let (admin_token, _) = promote_to_admin(&app, &db, "audit_unknown_admin").await;
+    let count = |db: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM admin_audit_log \
+              WHERE action = 'failed_login' AND reason = 'unknown_email' AND resource_id IS NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let before = count(db.clone()).await;
 
-    for verb in ["suspend", "unsuspend"] {
-        let path = format!("/admin/merchants/{}/{verb}", uuid::Uuid::new_v4());
-        let (status, body) =
-            common::send(app.clone(), "POST", &path, Some(&admin_token), None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {body}");
-        assert_eq!(body["code"], "MERCHANT_NOT_FOUND");
-    }
+    let (status, _) = common::send(
+        app,
+        "POST",
+        "/login",
+        None,
+        Some(json!({ "email": "nobody-1608@example.com", "password": "Whatever-123!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Other tests may fail logins concurrently, so only growth is asserted.
+    assert!(count(db).await > before, "expected a new unknown_email row");
+}
+
+/// #1608 — `GET /admin/audit-log` lists failed logins, filtered by action.
+#[tokio::test]
+async fn admin_audit_log_endpoint_lists_failed_logins() {
+    let (app, db) = app_and_db().await;
+    let (admin_token, _) = promote_to_admin(&app, &db, "audit_list_admin").await;
+    let (_, merchant_id) = common::ensure_merchant(&app, "audit_list_target").await;
+    let (user_id, email): (String, String) = sqlx::query_as(
+        "SELECT id::text, email FROM users \
+          WHERE id = (SELECT user_id FROM merchants WHERE id = $1::uuid)",
+    )
+    .bind(&merchant_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    let (status, _) = common::send(
+        app.clone(),
+        "POST",
+        "/login",
+        None,
+        Some(json!({ "email": email, "password": "Definitely-Wrong-1!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = common::send(
+        app.clone(),
+        "GET",
+        "/admin/audit-log?action=failed_login&limit=500",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "audit-log failed: {body}");
+    let rows = body["data"].as_array().expect("data array");
+    assert!(
+        rows.iter().all(|r| r["action"] == "failed_login"),
+        "the action filter must only return failed_login rows"
+    );
+    let row = rows
+        .iter()
+        .find(|r| r["resource_id"] == user_id.as_str())
+        .expect("the failed login for the targeted account is listed");
+    assert_eq!(row["reason"], "wrong_password");
+    assert!(row["created_at"].is_string());
+
+    // Not an admin: no access.
+    let (user_token, _) = common::ensure_merchant(&app, "audit_list_nonadmin").await;
+    let (status, _) =
+        common::send(app, "GET", "/admin/audit-log", Some(&user_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

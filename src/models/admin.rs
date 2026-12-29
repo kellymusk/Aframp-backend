@@ -14,6 +14,21 @@ pub struct AdminUserRow {
     pub merchant_name: Option<String>,
 }
 
+/// One row of `GET /admin/audit-log`: an admin request, or a failed login
+/// (`action = "failed_login"`, no `admin_user_id`, `resource_id` the targeted
+/// account when the email exists).
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct AdminAuditLogRow {
+    pub id: Uuid,
+    pub admin_user_id: Option<Uuid>,
+    pub action: String,
+    pub resource_type: Option<String>,
+    pub resource_id: Option<Uuid>,
+    pub ip_address: Option<String>,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct AdminMerchantRow {
     pub id: Uuid,

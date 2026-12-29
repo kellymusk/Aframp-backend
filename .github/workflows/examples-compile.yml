@@ -1,0 +1,41 @@
+name: Compile examples
+
+# Ensures every binary under examples/ compiles whenever src/ or the examples
+# themselves change. This catches the case where a service function's signature
+# changes without updating the example (issue #1653).
+#
+# `cargo test` does not compile examples by default, so this check would
+# otherwise be silent.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  compile-examples:
+    name: cargo build --examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-examples-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Compile all examples
+        # --locked ensures the pinned Cargo.lock is respected.
+        # This step fails if any example binary no longer compiles, surfacing
+        # broken examples before they reach production or confuse contributors.
+        run: cargo build --locked --examples

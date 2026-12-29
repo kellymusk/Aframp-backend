@@ -1,6 +1,6 @@
 # #1242 — Run `admin::overview()` queries concurrently
 
-**Status:** implemented (see #1485)
+**Status:** implemented (see #1485); the two-wave `try_join!` below was replaced by a single statement in #1613, which keeps the latency win and reads one snapshot. See the doc comment on `services::admin::overview`.
 
 ## Problem
 

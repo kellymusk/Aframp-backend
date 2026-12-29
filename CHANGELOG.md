@@ -11,23 +11,37 @@ headings.
 > **Maintainer note:** Every PR that touches the public API contract
 > (`src/api/`, `src/models/`, `API.md`, `openapi.yaml`) must add an entry to
 > the relevant `[Unreleased]` section before merging.
+>
+> **Writing an entry:** pick one of `Added`, `Changed`, `Deprecated`,
+> `Removed`, `Fixed` or `Security`, and follow
+> [`docs/CHANGELOG_TEMPLATE.md`](docs/CHANGELOG_TEMPLATE.md). Check it with
+> `python3 scripts/check_changelog.py`. The sections below `[Unreleased]`
+> predate this format and are kept as written; the check only covers
+> `[Unreleased]` and versioned releases.
 
 ---
 
 ## [Unreleased]
 
 ### Added
+- `GET /admin/payments/{id}`: read a single payment, including its `flagged`
+  status, without paging through `/admin/transactions` (#1674).
+- `scripts/check_column_constants.py`: checks the SQL column-list constants
+  against a migrated database and their row structs, with a proposal for typed
+  lists and a CI job (`docs/proposals/1678-typed-column-lists.md`).
+- Changelog format guide (`docs/CHANGELOG_TEMPLATE.md`) and a format check,
+  `scripts/check_changelog.py` (#1616).
+- ADR-005 documenting the account-deletion flow, including removal of the
+  account's API keys (#1617).
+- `GET /me` is documented in `openapi.yaml` with an `ETag` response header,
+  `If-None-Match` and `304 Not Modified`; the server-side change is described
+  in `docs/proposals/1615-me-etag.md` and is not live yet (#1615).
 - `GET /analytics/payments/summary`: confirmed payment count plus per-asset
   volume, count and per-day breakdown for a `from`/`to` window (#1593).
 - `payment_type` (`deposit` | `sweep`) on `GET /transactions` rows and as the
   last CSV export column, backed by migration `0040_payment_type.sql` (#1591).
 - `threshold` query parameter on `GET /admin/webhooks/health`, which is now
   routed (#1590).
-- Email verification for new accounts, with expiring verification tokens and
-  authenticated email changes held pending until the new address is verified.
-- Role-based admin access (`super_admin`, `support`, and `finance`).
-- Deposit anomaly flagging: unusually large deposits are still credited but
-  marked for admin review.
 - Webhook event type storage for provider delivery callbacks, including Termii
   event names in the webhook audit trail.
 - Prometheus proposal for deposit-worker poll-duration and processed-deposit
@@ -74,6 +88,17 @@ headings.
 - `claimable_balance_created` operation type is now detected by the deposit
   worker in addition to `payment`, `create_account`, and
   `path_payment_strict_*`.
+- `GET /balances/supported-assets` is documented in `openapi.yaml` and
+  `API.md` (`[{ asset, network, min_deposit_stroops }]`); the server change is
+  described in `docs/proposals/1621-supported-assets-endpoint.md` and is not
+  live yet (#1621).
+- `from` / `to` on `GET /transactions` accept RFC 3339 timestamps as well as
+  dates in the documented contract; making them work together with `cursor` is
+  described in `docs/proposals/1619-transactions-range-cursor.md` (#1619).
+- Audit of `payment_requests.memo` uniqueness
+  (`docs/proposals/1620-payment-request-memo-uniqueness.md`) and tests pinning
+  it (#1620); a note on `POST /logout` with a legacy token that has no `jti`,
+  and a test for it (#1618).
 
 ### Changed
 - The `/admin` dashboard CSP script hash is now a compile-time constant
@@ -81,6 +106,24 @@ headings.
 - Deposit correlation: the worker now matches incoming payments to payment
   requests via Stellar transaction memo (Horizon queried with
   `join=transactions`) instead of amount alone.
+- `GET /payment-requests` now returns a weak `ETag` computed from a cheap
+  per-merchant aggregate before the page query runs, so a matching
+  `If-None-Match` returns `304` without loading rows (#1605).
+- `GET /admin` (dashboard shell) is sent with `Cache-Control: no-store` and an
+  `ETag` derived from the page, so proxies never serve a stale inline
+  script (#1603).
+- Startup config validation lists every missing required variable at once, and
+  `STELLAR_POLL_CONCURRENCY` / `STELLAR_MIN_CONFIRMATIONS` now reject bad values
+  instead of quietly using the default (#1604).
+
+### Security
+- Email verification for new accounts, with expiring verification tokens;
+  authenticated email changes are held pending until the new address is
+  verified.
+- Role-based admin access (`super_admin`, `support`, and `finance`) so admin
+  accounts get only the access their role needs.
+- Deposit anomaly flagging: unusually large deposits are still credited but
+  marked for admin review.
 
 ### Fixed
 - `POST /admin/merchants/{id}/suspend` on an already-suspended merchant no

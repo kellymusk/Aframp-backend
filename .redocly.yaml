@@ -1,0 +1,22 @@
+extends:
+  - recommended
+
+rules:
+  # Every 2xx response must have a defined response schema
+  response-contains-property:
+    severity: error
+    responses:
+      - '200'
+      - '201'
+      - '202'
+
+  # Disallow undefined $ref references and missing required fields
+  no-unresolved-refs: error
+  operation-operationId: warn
+  operation-summary: warn
+  tag-description: warn
+
+  # Require every 4xx/5xx response to match the standard { error, code } shape
+  # enforced via the shared ApiError $ref in components/responses
+  no-inline-enums: warn
+  spec-strict-refs: error

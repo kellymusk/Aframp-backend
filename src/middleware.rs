@@ -21,7 +21,7 @@ use crate::error::{unsupported_media_type, ApiError, ErrorCode};
 /// `Strict-Transport-Security` value advertised in production. One year,
 /// including subdomains, matching the proposal in
 /// `docs/proposals/1248-hsts-header.md`.
-pub const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
+pub const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
 /// Generates the `X-Request-ID` correlating one request across logs and a
 /// client bug report. An incoming `X-Request-ID` is trusted and echoed back

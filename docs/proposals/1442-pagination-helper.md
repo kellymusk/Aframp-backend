@@ -33,3 +33,9 @@ Handlers become `let cursor = parse_cursor(params.cursor.as_deref())?;`.
 
 ## Rollout
 Mechanical replacement per handler; no API behaviour change.
+
+
+## Related
+The stability guarantee under concurrent inserts is documented in
+`src/pagination.rs` and tested in `tests/pagination_flow.rs`. This proposal
+only changes cursor parsing, so those tests must keep passing unchanged.

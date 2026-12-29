@@ -181,6 +181,34 @@ async fn invalid_paystack_signature_is_rejected_without_reconciliation() {
     assert_eq!(status, "pending");
 }
 
+#[tokio::test]
+async fn missing_paystack_signature_is_rejected_without_reconciliation() {
+    let state = state().await;
+    let app = aframp::router(state.clone());
+    let (withdrawal_id, _) = pending_withdrawal(&state, &app, "webhook_missing_signature").await;
+    let body = serde_json::to_vec(&json!({
+        "event": "transfer.success",
+        "data": { "reference": withdrawal_id }
+    }))
+    .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/webhooks/paystack")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let status: String = sqlx::query_scalar("SELECT status FROM withdrawals WHERE id = $1")
+        .bind(withdrawal_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+}
+
 /// A live transfer parked as `processing` (e.g. awaiting OTP) is still in
 /// flight: its later transfer.failed webhook must fail and refund it.
 #[tokio::test]

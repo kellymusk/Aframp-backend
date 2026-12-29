@@ -12,7 +12,7 @@ mod wallet;
 mod withdrawal;
 
 pub use admin::{
-    AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
+    AdminAuditLogRow, AdminMerchantRow, AdminOverview, AdminPaymentRequestRow, AdminTransactionRow, AdminUserRow,
     AdminWalletRow, AdminWithdrawalRow, AssetTotal, StatusCount,
 };
 pub use api_key::ApiKey;
