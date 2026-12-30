@@ -125,6 +125,11 @@ headings.
 - Deposit anomaly flagging: unusually large deposits are still credited but
   marked for admin review.
 
+### Fixed
+- `POST /admin/merchants/{id}/suspend` on an already-suspended merchant no
+  longer overwrites the original `suspended_at`. Unsuspending a merchant that
+  isn't suspended is likewise a no-op.
+
 ---
 
 ## OTP Rollout — Breaking change (2024, exact date TBD)

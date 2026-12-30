@@ -297,7 +297,8 @@ pub async fn events(
 
 /// `POST /admin/merchants/{id}/suspend` — suspend a merchant account.
 /// The merchant will receive 403 on /login, /payment-requests, and /withdraw
-/// until unsuspended.
+/// until unsuspended. Suspending twice keeps the original `suspended_at`.
+/// The `AdminUser` extractor records the audit log entry.
 pub async fn suspend_merchant(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -311,6 +312,8 @@ pub async fn suspend_merchant(
 }
 
 /// `POST /admin/merchants/{id}/unsuspend` — reinstate a suspended merchant.
+/// A no-op for a merchant that isn't suspended. The `AdminUser` extractor
+/// records the audit log entry.
 pub async fn unsuspend_merchant(
     State(state): State<AppState>,
     _admin: AdminUser,
